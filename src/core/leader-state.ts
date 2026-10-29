@@ -24,6 +24,21 @@ export class LeaderState {
     return index;
   }
 
+  matchIndexFor(peer: NodeId): LogIndex {
+    this.nextIndexFor(peer);
+    return this.matchIndex.get(peer)!;
+  }
+
+  acknowledge(peer: NodeId, index: LogIndex): void {
+    const matched = Math.max(this.matchIndexFor(peer), index);
+    this.matchIndex.set(peer, matched);
+    this.nextIndex.set(peer, matched + 1);
+  }
+
+  backtrack(peer: NodeId): void {
+    this.nextIndex.set(peer, Math.max(this.matchIndexFor(peer) + 1, this.nextIndexFor(peer) - 1));
+  }
+
   snapshot(): LeaderStateSnapshot {
     return {
       nextIndex: Object.fromEntries(this.nextIndex),

@@ -35,3 +35,49 @@ describe("AppendEntries receiver (heartbeat)", () => {
     assert.deepEqual(result, { term: 2, success: false });
   });
 });
+
+describe("AppendEntries log replication", () => {
+  const entry = (term: number, command: unknown) => ({ term, command });
+  const initial = [entry(1, "a"), entry(2, "b"), entry(2, "c")];
+
+  it("persists new entries before acknowledging them", () => {
+    const { node, storage } = createIdleNode();
+    assert.equal(node.handleAppendEntries({ ...heartbeat, term: 1, entries: [entry(1, "a")] }).success, true);
+    assert.deepEqual(storage.load().log, [entry(1, "a")]);
+    assert.equal(node.showLog().entries[0]?.index, 1);
+  });
+
+  it("rejects a mismatched prefix without changing log or commit index", () => {
+    const { node, storage } = createIdleNode({ currentTerm: 3, votedFor: null, log: initial });
+    const result = node.handleAppendEntries({ ...heartbeat, term: 3, prevLogIndex: 2, prevLogTerm: 1,
+      entries: [entry(3, "replacement")], leaderCommit: 3 });
+    assert.equal(result.success, false);
+    assert.deepEqual(storage.load().log, initial);
+    assert.equal(node.status().commitIndex, 0);
+  });
+
+  it("truncates only at the first conflict and appends the new suffix", () => {
+    const { node, storage } = createIdleNode({ currentTerm: 3, votedFor: null, log: initial });
+    const args = { ...heartbeat, term: 3, entries: [entry(1, "a"), entry(3, "replacement")], leaderCommit: 10 };
+    node.handleAppendEntries(args);
+    node.handleAppendEntries(args);
+    assert.deepEqual(storage.load().log, [entry(1, "a"), entry(3, "replacement")]);
+    assert.equal(node.status().commitIndex, 2);
+  });
+
+  it("preserves the suffix on a shorter matching request and limits commit to the proven prefix", () => {
+    const { node, storage } = createIdleNode({ currentTerm: 3, votedFor: null, log: initial });
+    node.handleAppendEntries({ ...heartbeat, term: 3, entries: [entry(1, "a")], leaderCommit: 3 });
+    assert.deepEqual(storage.load().log, initial);
+    assert.equal(node.status().commitIndex, 1);
+    node.handleAppendEntries({ ...heartbeat, term: 3, prevLogIndex: 3, prevLogTerm: 2, leaderCommit: 3 });
+    node.handleAppendEntries({ ...heartbeat, term: 3 });
+    assert.equal(node.status().commitIndex, 3);
+  });
+
+  it("returns detached snapshots", () => {
+    const { node } = createIdleNode({ currentTerm: 1, votedFor: null, log: [entry(1, { value: 1 })] });
+    (node.showLog().entries[0]?.command as { value: number }).value = 99;
+    assert.deepEqual(node.showLog().entries[0]?.command, { value: 1 });
+  });
+});

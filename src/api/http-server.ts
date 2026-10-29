@@ -1,10 +1,11 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import type { RaftNode } from "../core/raft-node.js";
+import { NotLeaderError, type RaftNode } from "../core/raft-node.js";
 import { InvalidMessageError } from "../codec/validation.js";
 import { parseAppendEntriesArgs, parseRequestVoteArgs } from "../rpc/codec.js";
+import { parseCommands } from "./codec.js";
 import { RaftRoutes } from "../rpc/routes.js";
 
-export type RaftHttpNode = Pick<RaftNode, "status" | "handleRequestVote" | "handleAppendEntries">;
+export type RaftHttpNode = Pick<RaftNode, "status" | "handleRequestVote" | "handleAppendEntries" | "showLog" | "addEntries">;
 
 type RouteHandler = (body: unknown) => unknown;
 
@@ -13,6 +14,8 @@ const maxBodyBytes = 1024 * 1024;
 export function createHttpServer(node: RaftHttpNode): Server {
   const routes = new Map<string, RouteHandler>([
     ["GET /status", () => node.status()],
+    ["GET /log", () => node.showLog()],
+    ["POST /entries", (body) => node.addEntries(parseCommands(body))],
     [`POST ${RaftRoutes.requestVote}`, (body) => node.handleRequestVote(parseRequestVoteArgs(body))],
     [`POST ${RaftRoutes.appendEntries}`, (body) => node.handleAppendEntries(parseAppendEntriesArgs(body))],
   ]);
@@ -35,8 +38,12 @@ async function handleRequest(
   }
   try {
     const body = request.method === "POST" ? await readJsonBody(request) : undefined;
-    sendJson(response, 200, handler(body));
+    sendJson(response, request.method === "POST" && pathname === "/entries" ? 202 : 200, handler(body));
   } catch (error) {
+    if (error instanceof NotLeaderError) {
+      sendJson(response, 409, { error: error.message, leaderId: error.leaderId });
+      return;
+    }
     if (error instanceof InvalidMessageError) {
       sendJson(response, 400, { error: error.message });
       return;

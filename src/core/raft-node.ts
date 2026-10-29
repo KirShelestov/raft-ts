@@ -14,7 +14,7 @@ import type { StateStorage } from "./storage.js";
 import { ElectionTimer, HeartbeatTimer } from "./timers.js";
 import { assertValidTiming, defaultTiming, type RaftTiming } from "./timing.js";
 import type { RaftTransport } from "./transport.js";
-import { Role, type LogIndex, type NodeId, type Term } from "./types.js";
+import { Role, type LogEntry, type LogIndex, type NodeId, type Term } from "./types.js";
 
 export interface RaftNodeOptions {
   readonly id: NodeId;
@@ -24,6 +24,12 @@ export interface RaftNodeOptions {
   readonly timing?: RaftTiming;
   readonly logger?: Logger;
   readonly random?: () => number;
+}
+
+export class NotLeaderError extends Error {
+  constructor(readonly leaderId: NodeId | null) {
+    super("Entries can only be added to a running leader");
+  }
 }
 
 export class RaftNode {
@@ -43,6 +49,7 @@ export class RaftNode {
   private lastApplied: LogIndex = 0;
   private leaderState: LeaderState | null = null;
   private votesReceived = new Set<NodeId>();
+  private readonly replicationInFlight = new Map<NodeId, LeaderState>();
 
   constructor(options: RaftNodeOptions) {
     if (options.peers.includes(options.id)) {
@@ -64,7 +71,7 @@ export class RaftNode {
       () => this.onElectionTimeout(),
       options.random,
     );
-    this.heartbeatTimer = new HeartbeatTimer(this.timing.heartbeatIntervalMs, () => this.sendHeartbeats());
+    this.heartbeatTimer = new HeartbeatTimer(this.timing.heartbeatIntervalMs, () => this.replicateToPeers());
   }
 
   start(): void {
@@ -77,6 +84,7 @@ export class RaftNode {
     this.commitIndex = 0;
     this.lastApplied = 0;
     this.leaderState = null;
+    this.replicationInFlight.clear();
     this.votesReceived.clear();
     this.logger.info(`started as follower in term ${this.state.currentTerm}`);
     this.electionTimer.reset();
@@ -108,6 +116,32 @@ export class RaftNode {
     };
   }
 
+  showLog(): { entries: readonly (LogEntry & { index: LogIndex })[]; commitIndex: LogIndex; lastApplied: LogIndex } {
+    return {
+      entries: this.state.log.toArray().map((entry, offset) => ({ index: offset + 1, ...entry })),
+      commitIndex: this.commitIndex,
+      lastApplied: this.lastApplied,
+    };
+  }
+
+  addEntries(commands: readonly unknown[]): { firstIndex: LogIndex; lastIndex: LogIndex; term: Term } {
+    if (!this.running || this.role !== Role.Leader) {
+      throw new NotLeaderError(this.leaderId);
+    }
+    if (commands.length === 0) {
+      throw new RangeError("At least one command is required");
+    }
+    const firstIndex = this.state.log.lastIndex + 1;
+    const term = this.state.currentTerm;
+    this.state.replaceLog([
+      ...this.state.log.toArray(),
+      ...commands.map((command) => ({ term, command })),
+    ]);
+    this.advanceCommitIndex();
+    this.replicateToPeers();
+    return { firstIndex, lastIndex: this.state.log.lastIndex, term };
+  }
+
   handleRequestVote(args: RequestVoteArgs): RequestVoteResult {
     this.observeTerm(args.term);
     if (args.term < this.state.currentTerm) {
@@ -137,8 +171,21 @@ export class RaftNode {
     }
     this.recognizeLeader(args.leaderId);
     this.resetElectionTimer();
-    const matches = this.state.log.termAt(args.prevLogIndex) === args.prevLogTerm;
-    return this.appendResult(matches);
+    if (this.state.log.termAt(args.prevLogIndex) !== args.prevLogTerm) {
+      return this.appendResult(false);
+    }
+    const incoming = args.entries;
+    const conflict = incoming.findIndex((entry, offset) =>
+      this.state.log.termAt(args.prevLogIndex + offset + 1) !== entry.term);
+    if (conflict !== -1) {
+      this.state.replaceLog([
+        ...this.state.log.toArray().slice(0, args.prevLogIndex + conflict),
+        ...incoming.slice(conflict),
+      ]);
+    }
+    this.commitIndex = Math.max(this.commitIndex,
+      Math.min(args.leaderCommit, args.prevLogIndex + incoming.length));
+    return this.appendResult(true);
   }
 
   private observeTerm(term: Term): boolean {
@@ -186,7 +233,7 @@ export class RaftNode {
       lastLogTerm: this.state.log.lastTerm,
     };
     for (const peer of this.peers) {
-      void this.requestVote(peer, args);
+      this.requestVote(peer, args);
     }
   }
 
@@ -229,6 +276,7 @@ export class RaftNode {
     const previousRole = this.role;
     this.role = Role.Follower;
     this.leaderState = null;
+    this.replicationInFlight.clear();
     this.votesReceived.clear();
     this.heartbeatTimer.stop();
     if (previousRole === Role.Leader) {
@@ -246,33 +294,66 @@ export class RaftNode {
     }
   }
 
-  private sendHeartbeats(): void {
+  private replicateToPeers(): void {
     for (const peer of this.peers) {
-      void this.sendHeartbeat(peer);
+      void this.replicateToPeer(peer);
     }
   }
 
-  private async sendHeartbeat(peer: NodeId): Promise<void> {
-    if (!this.running || this.leaderState === null) {
+  private async replicateToPeer(peer: NodeId): Promise<void> {
+    const progress = this.leaderState;
+    if (!this.running || progress === null || this.replicationInFlight.get(peer) === progress) {
       return;
     }
-    const prevLogIndex = this.leaderState.nextIndexFor(peer) - 1;
-    const args: AppendEntriesArgs = {
-      term: this.state.currentTerm,
-      leaderId: this.id,
-      prevLogIndex,
-      prevLogTerm: this.state.log.requireTermAt(prevLogIndex),
-      entries: [],
-      leaderCommit: this.commitIndex,
-    };
-    let result: AppendEntriesResult;
+    this.replicationInFlight.set(peer, progress);
     try {
-      result = await this.transport.appendEntries(peer, args);
+      while (this.running && this.leaderState === progress) {
+        const prevLogIndex = progress.nextIndexFor(peer) - 1;
+        const args: AppendEntriesArgs = {
+          term: this.state.currentTerm,
+          leaderId: this.id,
+          prevLogIndex,
+          prevLogTerm: this.state.log.requireTermAt(prevLogIndex),
+          entries: this.state.log.entriesFrom(prevLogIndex + 1),
+          leaderCommit: this.commitIndex,
+        };
+        const result = await this.transport.appendEntries(peer, args);
+        if (!this.running || this.observeTerm(result.term) || this.leaderState !== progress
+          || result.term !== args.term) {
+          return;
+        }
+        if (!result.success) {
+          progress.backtrack(peer);
+          continue;
+        }
+        progress.acknowledge(peer, prevLogIndex + args.entries.length);
+        this.advanceCommitIndex();
+        if (progress.nextIndexFor(peer) > this.state.log.lastIndex && args.leaderCommit === this.commitIndex) {
+          return;
+        }
+      }
     } catch {
+    } finally {
+      if (this.replicationInFlight.get(peer) === progress) {
+        this.replicationInFlight.delete(peer);
+      }
+    }
+  }
+
+  private advanceCommitIndex(): void {
+    const progress = this.leaderState;
+    if (progress === null) {
       return;
     }
-    if (this.running) {
-      this.observeTerm(result.term);
+    for (let index = this.state.log.lastIndex; index > this.commitIndex; index--) {
+      if (this.state.log.termAt(index) !== this.state.currentTerm) {
+        continue;
+      }
+      const replicated = 1 + this.peers.filter((peer) => progress.matchIndexFor(peer) >= index).length;
+      if (this.isMajority(replicated)) {
+        this.commitIndex = index;
+        return;
+      }
     }
   }
 

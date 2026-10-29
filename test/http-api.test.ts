@@ -27,6 +27,8 @@ function lateBound(id: NodeId): RaftHttpNode {
   };
   return {
     status: () => node().status(),
+    showLog: () => node().showLog(),
+    addEntries: (commands) => node().addEntries(commands),
     handleRequestVote: (args) => node().handleRequestVote(args),
     handleAppendEntries: (args) => node().handleAppendEntries(args),
   };
@@ -120,6 +122,46 @@ describe("HTTP API over a real 3-node cluster", () => {
   it("rejects malformed RPC bodies with 400", async () => {
     const response = await postJson("n1", "/raft/append-entries", { term: "one" });
     assert.equal(response.status, 400);
+  });
+
+  it("accepts a batch through REST and exposes the replicated log on all nodes", async () => {
+    const statuses = await Promise.all(ids.map(fetchStatus));
+    const leader = statuses.find((status) => status.role === Role.Leader)!;
+    const commands = ["hello", { action: "example", value: 42 }, null];
+    const response = await postJson(leader.id, "/entries", { commands });
+    assert.equal(response.status, 202);
+    assert.deepEqual(await response.json(), { firstIndex: 1, lastIndex: 3, term: leader.currentTerm });
+    await waitFor(async () => {
+      const current = await Promise.all(ids.map(fetchStatus));
+      return current.every((s) => s.commitIndex === 3) || undefined;
+    });
+    for (const id of ids) {
+      const logResponse = await fetch(new URL("/log", urlOf(id)));
+      assert.equal(logResponse.status, 200);
+      assert.deepEqual(await logResponse.json(), {
+        entries: commands.map((command, i) => ({ index: i + 1, term: leader.currentTerm, command })),
+        commitIndex: 3,
+        lastApplied: 0,
+      });
+    }
+  });
+
+  it("returns 409 with the known leader for a follower write", async () => {
+    const statuses = await Promise.all(ids.map(fetchStatus));
+    const follower = statuses.find((s) => s.role === Role.Follower)!;
+    const response = await postJson(follower.id, "/entries", { commands: ["rejected"] });
+    assert.equal(response.status, 409);
+    assert.equal((await response.json() as { leaderId: string }).leaderId, follower.leaderId);
+    assert.equal(nodes.get(follower.id)!.status().lastLogIndex, 3);
+  });
+
+  it("rejects malformed add-entries requests without changing the log", async () => {
+    for (const body of [{}, { commands: [] }, { commands: "no" }, null, ["no"]]) {
+      assert.equal((await postJson("n1", "/entries", body)).status, 400);
+    }
+    const response = await fetch(new URL("/entries", urlOf("n1")), { method: "POST", body: "{" });
+    assert.equal(response.status, 400);
+    assert.equal(nodes.get("n1")!.status().lastLogIndex, 3);
   });
 
   it("returns 404 for unknown routes", async () => {

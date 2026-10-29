@@ -1,17 +1,27 @@
 import { RaftLog } from "./raft-log.js";
 import type { StateStorage } from "./storage.js";
-import type { NodeId, Term } from "./types.js";
+import type { LogEntry, NodeId, Term } from "./types.js";
 
 export class PersistentState {
   private term: Term;
   private vote: NodeId | null;
-  readonly log: RaftLog;
+  private currentLog: RaftLog;
 
   constructor(private readonly storage: StateStorage) {
     const snapshot = storage.load();
     this.term = snapshot.currentTerm;
     this.vote = snapshot.votedFor;
-    this.log = new RaftLog(snapshot.log);
+    this.currentLog = new RaftLog(snapshot.log);
+  }
+
+  get log(): RaftLog {
+    return this.currentLog;
+  }
+
+  replaceLog(entries: readonly LogEntry[]): void {
+    const log = new RaftLog(entries);
+    this.storage.save({ currentTerm: this.term, votedFor: this.vote, log: log.toArray() });
+    this.currentLog = log;
   }
 
   get currentTerm(): Term {

@@ -37,7 +37,6 @@ describe("Launching two configured nodes in separate processes", () => {
         rmSync(directory, { recursive: true, force: true });
       });
 
-      // Reserve both ports together so that the OS cannot return the same port twice.
       const reservations = [createServer(), createServer()];
       t.after(() => {
         for (const server of reservations) {
@@ -59,7 +58,6 @@ describe("Launching two configured nodes in separate processes", () => {
         output = "";
         for (const { id } of members) {
           const args = ["--import", "tsx", "src/main.ts", "--id", id, "--config", configPath, "--data-dir", dataDir];
-          // Also exercise the default mode, which must continue to persist to disk.
           if (storage === "memory") {
             args.push("--storage", "memory");
           }
@@ -101,11 +99,10 @@ describe("Launching two configured nodes in separate processes", () => {
 
       startNodes();
       const leader = await waitForLeader();
-      await delay(900); // Three maximum election timeouts with real HTTP heartbeats.
+      await delay(900);
       assert.deepEqual(await waitForLeader(), leader);
       assert.match(output, new RegExp(`storage=${storage}, cluster size=2, quorum=2`));
 
-      // Advance the term well beyond a fresh process to make a reset observable.
       const target = members[0];
       assert.ok(target);
       const higherTerm = leader.currentTerm + 100;
@@ -118,6 +115,15 @@ describe("Launching two configured nodes in separate processes", () => {
       assert.equal(response.status, 200);
       await response.json();
       const beforeRestart = await waitForLeader(higherTerm);
+      const leaderMember = members.find((member) => member.id === beforeRestart.id)!;
+      const added = await fetch(new URL("/entries", leaderMember.url), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ commands: ["survive restart", { value: 42 }] }),
+      });
+      assert.equal(added.status, 202);
+      await added.json();
+      await waitFor(async () => (await statuses()).every((status) => status.commitIndex === 2) || undefined);
       await stopNodes();
 
       let existingFile: string | undefined;
@@ -128,7 +134,6 @@ describe("Launching two configured nodes in separate processes", () => {
         }
       } else {
         assert.equal(existsSync(dataDir), false);
-        // Memory mode must also ignore state left on disk by an earlier file-mode run.
         mkdirSync(dataDir);
         existingFile = JSON.stringify({ currentTerm: higherTerm + 100, votedFor: "n1", log: [] });
         writeFileSync(join(dataDir, "n1.json"), existingFile);
@@ -138,8 +143,27 @@ describe("Launching two configured nodes in separate processes", () => {
       const restarted = await waitForLeader();
       if (storage === "file") {
         assert.ok(restarted.currentTerm > beforeRestart.currentTerm);
+        for (const status of await statuses()) {
+          assert.equal(status.lastLogIndex, 2);
+        }
+        const newLeader = members.find((member) => member.id === restarted.id)!;
+        const added = await fetch(new URL("/entries", newLeader.url), {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ commands: ["new term"] }),
+        });
+        assert.equal(added.status, 202);
+        await added.json();
+        await waitFor(async () => (await statuses()).every((status) => status.commitIndex === 3) || undefined);
+        for (const member of members) {
+          const response = await fetch(new URL("/log", member.url));
+          const log = await response.json() as { entries: { command: unknown }[] };
+          assert.deepEqual(log.entries.map((entry) => entry.command),
+            ["survive restart", { value: 42 }, "new term"]);
+        }
       } else {
         assert.ok(restarted.currentTerm < higherTerm);
+        assert.ok((await statuses()).every((status) => status.lastLogIndex === 0));
         assert.equal(readFileSync(join(dataDir, "n1.json"), "utf8"), existingFile);
         assert.equal(existsSync(join(dataDir, "n2.json")), false);
       }
