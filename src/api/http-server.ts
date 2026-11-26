@@ -2,14 +2,13 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { NotLeaderError, type RaftNode } from "../core/raft-node.js";
 import { InvalidMessageError } from "../codec/validation.js";
 import { parseAppendEntriesArgs, parseRequestVoteArgs } from "../rpc/codec.js";
+import { maxAppendEntriesBodyBytes, maxJsonBodyBytes } from "../rpc/limits.js";
 import { parseCommands } from "./codec.js";
 import { RaftRoutes } from "../rpc/routes.js";
 
 export type RaftHttpNode = Pick<RaftNode, "status" | "handleRequestVote" | "handleAppendEntries" | "showLog" | "addEntries">;
 
 type RouteHandler = (body: unknown) => unknown;
-
-const maxBodyBytes = 1024 * 1024;
 
 export function createHttpServer(node: RaftHttpNode): Server {
   const routes = new Map<string, RouteHandler>([
@@ -37,7 +36,8 @@ async function handleRequest(
     return;
   }
   try {
-    const body = request.method === "POST" ? await readJsonBody(request) : undefined;
+    const maxBodyBytes = pathname === RaftRoutes.appendEntries ? maxAppendEntriesBodyBytes : maxJsonBodyBytes;
+    const body = request.method === "POST" ? await readJsonBody(request, maxBodyBytes) : undefined;
     sendJson(response, request.method === "POST" && pathname === "/entries" ? 202 : 200, handler(body));
   } catch (error) {
     if (error instanceof NotLeaderError) {
@@ -52,7 +52,7 @@ async function handleRequest(
   }
 }
 
-async function readJsonBody(request: IncomingMessage): Promise<unknown> {
+async function readJsonBody(request: IncomingMessage, maxBodyBytes: number): Promise<unknown> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of request) {

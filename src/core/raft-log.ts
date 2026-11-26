@@ -46,8 +46,8 @@ export class RaftLog {
     return term;
   }
 
-  entriesFrom(index: LogIndex): readonly LogEntry[] {
-    return structuredClone(this.entries.slice(index - 1));
+  entriesFrom(index: LogIndex, lastIndex: LogIndex = this.lastIndex): readonly LogEntry[] {
+    return structuredClone(this.entries.slice(index - 1, lastIndex));
   }
 
   toArray(): readonly LogEntry[] {

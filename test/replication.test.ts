@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import { describe, it } from "node:test";
-import type { AppendEntriesResult } from "../src/core/messages.js";
+import type { AppendEntriesArgs, AppendEntriesResult } from "../src/core/messages.js";
 import { NotLeaderError, RaftNode } from "../src/core/raft-node.js";
 import { Role } from "../src/core/types.js";
 import { MemoryStateStorage } from "../src/storage/memory-state-storage.js";
@@ -10,6 +10,43 @@ import { unreachableTransport } from "./support/single-node.js";
 import { waitFor } from "./support/wait.js";
 
 describe("log replication", () => {
+  it("sends client additions together on the next heartbeat, even with an RPC in flight", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    const requests: AppendEntriesArgs[] = [];
+    let acknowledgeHeartbeat: ((result: AppendEntriesResult) => void) | undefined;
+    const storage = new MemoryStateStorage();
+    const node = new RaftNode({ id: "n1", peers: ["n2"], storage, timing: fastTiming, random: () => 0,
+      transport: {
+        requestVote: async (_peer, args) => ({ term: args.term, voteGranted: true }),
+        appendEntries: async (_peer, args) => {
+          requests.push(args);
+          if (requests.length === 1) {
+            return new Promise((resolve) => { acknowledgeHeartbeat = resolve; });
+          }
+          return { term: args.term, success: true };
+        },
+      } });
+    t.after(() => node.stop());
+    node.start();
+    t.mock.timers.tick(fastTiming.electionTimeoutMinMs);
+    await nextTurn();
+    assert.deepEqual(requests.map(({ entries }) => entries), [[]]);
+    assert.ok(acknowledgeHeartbeat);
+
+    node.addEntries(["first"]);
+    node.addEntries(["second"]);
+    assert.deepEqual(storage.load().log.map(({ command }) => command), ["first", "second"]);
+    assert.equal(node.status().lastApplied, 0);
+    acknowledgeHeartbeat({ term: node.status().currentTerm, success: true });
+    await nextTurn();
+    assert.equal(requests.length, 1);
+
+    t.mock.timers.tick(fastTiming.heartbeatIntervalMs);
+    await nextTurn();
+    assert.deepEqual(requests[1]?.entries.map(({ command }) => command), ["first", "second"]);
+    assert.equal(node.status().lastApplied, 2);
+  });
+
   it("commits a batch on every node and rejects follower writes", async (t) => {
     const cluster = TestCluster.ofSize(3);
     t.after(() => cluster.shutdown());
@@ -52,6 +89,7 @@ describe("log replication", () => {
     const majority = cluster.ids.filter((id) => id !== oldLeader.id);
     const newLeader = cluster.node((await cluster.waitForLeader(majority)).id);
     assert.equal(oldLeader.status().commitIndex, 1);
+    assert.equal(oldLeader.status().lastApplied, 1);
     newLeader.addEntries(["replacement", "tail"]);
     await waitFor(() => newLeader.status().commitIndex === 3 || undefined);
     cluster.network.heal(oldLeader.id);
@@ -68,6 +106,7 @@ describe("log replication", () => {
     await waitFor(() => node.status().role === Role.Leader || undefined);
     node.addEntries(["one"]);
     assert.equal(node.status().commitIndex, 1);
+    assert.equal(node.status().lastApplied, 1);
     node.stop();
     assert.throws(() => node.addEntries(["two"]), NotLeaderError);
   });

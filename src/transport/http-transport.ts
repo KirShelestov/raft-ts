@@ -7,6 +7,7 @@ import type {
 import type { RaftTransport } from "../core/transport.js";
 import type { NodeId } from "../core/types.js";
 import { parseAppendEntriesResult, parseRequestVoteResult } from "../rpc/codec.js";
+import { maxJsonBodyBytes } from "../rpc/limits.js";
 import { RaftRoutes } from "../rpc/routes.js";
 
 export class HttpTransport implements RaftTransport {
@@ -16,14 +17,30 @@ export class HttpTransport implements RaftTransport {
   ) {}
 
   requestVote(peer: NodeId, args: RequestVoteArgs): Promise<RequestVoteResult> {
-    return this.call(peer, RaftRoutes.requestVote, args, parseRequestVoteResult);
+    return this.call(peer, RaftRoutes.requestVote, JSON.stringify(args), parseRequestVoteResult);
   }
 
-  appendEntries(peer: NodeId, args: AppendEntriesArgs): Promise<AppendEntriesResult> {
-    return this.call(peer, RaftRoutes.appendEntries, args, parseAppendEntriesResult);
+  async appendEntries(peer: NodeId, args: AppendEntriesArgs): Promise<AppendEntriesResult> {
+    const body = JSON.stringify(args);
+    if (args.entries.length <= 1 || Buffer.byteLength(body) <= maxJsonBodyBytes) {
+      return this.call(peer, RaftRoutes.appendEntries, body, parseAppendEntriesResult);
+    }
+
+    const midpoint = Math.floor(args.entries.length / 2);
+    const entries = args.entries.slice(0, midpoint);
+    const result = await this.appendEntries(peer, { ...args, entries });
+    if (!result.success || result.term !== args.term) {
+      return result;
+    }
+    return this.appendEntries(peer, {
+      ...args,
+      prevLogIndex: args.prevLogIndex + midpoint,
+      prevLogTerm: entries[midpoint - 1]!.term,
+      entries: args.entries.slice(midpoint),
+    });
   }
 
-  private async call<T>(peer: NodeId, path: string, body: unknown, parse: (value: unknown) => T): Promise<T> {
+  private async call<T>(peer: NodeId, path: string, body: string, parse: (value: unknown) => T): Promise<T> {
     const baseUrl = this.peerUrls.get(peer);
     if (baseUrl === undefined) {
       throw new Error(`Unknown peer: ${peer}`);
@@ -31,7 +48,7 @@ export class HttpTransport implements RaftTransport {
     const response = await fetch(new URL(path, baseUrl), {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
+      body,
       signal: AbortSignal.timeout(this.timeoutMs),
     });
     if (!response.ok) {

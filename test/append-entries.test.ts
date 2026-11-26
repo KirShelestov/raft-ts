@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { RaftNode } from "../src/core/raft-node.js";
 import { Role } from "../src/core/types.js";
-import { createIdleNode } from "./support/single-node.js";
+import { MemoryStateStorage } from "../src/storage/memory-state-storage.js";
+import { createIdleNode, unreachableTransport } from "./support/single-node.js";
 
 const heartbeat = { leaderId: "n2", prevLogIndex: 0, prevLogTerm: 0, entries: [], leaderCommit: 0 };
 
@@ -73,6 +75,24 @@ describe("AppendEntries log replication", () => {
     node.handleAppendEntries({ ...heartbeat, term: 3, prevLogIndex: 3, prevLogTerm: 2, leaderCommit: 3 });
     node.handleAppendEntries({ ...heartbeat, term: 3 });
     assert.equal(node.status().commitIndex, 3);
+  });
+
+  it("prints each confirmed entry in index order, once per run", () => {
+    const output: string[] = [];
+    const node = new RaftNode({ id: "n1", peers: ["n2"], storage: new MemoryStateStorage(),
+      transport: unreachableTransport, logger: { info: (message) => output.push(message), warn: () => {} } });
+    node.handleAppendEntries({ ...heartbeat, term: 1, entries: [entry(1, "hello"), entry(1, null)] });
+    assert.equal(node.status().lastApplied, 0);
+    assert.equal(output.some((message) => message.startsWith("state machine applied")), false);
+
+    const confirmed = { ...heartbeat, term: 1, prevLogIndex: 2, prevLogTerm: 1, leaderCommit: 2 };
+    node.handleAppendEntries(confirmed);
+    node.handleAppendEntries(confirmed);
+    assert.equal(node.status().lastApplied, 2);
+    assert.deepEqual(output.filter((message) => message.startsWith("state machine applied")), [
+      "state machine applied index=1 term=1 result='hello'",
+      "state machine applied index=2 term=1 result=null",
+    ]);
   });
 
   it("returns detached snapshots", () => {

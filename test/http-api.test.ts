@@ -7,6 +7,7 @@ import { createHttpServer, type RaftHttpNode } from "../src/api/http-server.js";
 import { RaftNode } from "../src/core/raft-node.js";
 import type { NodeStatus } from "../src/core/status.js";
 import { Role, type NodeId } from "../src/core/types.js";
+import { maxJsonBodyBytes } from "../src/rpc/limits.js";
 import { MemoryStateStorage } from "../src/storage/memory-state-storage.js";
 import { HttpTransport } from "../src/transport/http-transport.js";
 import { fastTiming } from "./support/test-cluster.js";
@@ -16,6 +17,7 @@ const ids: readonly NodeId[] = ["n1", "n2", "n3"];
 const nodes = new Map<NodeId, RaftNode>();
 const servers = new Map<NodeId, Server>();
 const urls = new Map<NodeId, string>();
+const appendBatches: number[] = [];
 
 function lateBound(id: NodeId): RaftHttpNode {
   const node = (): RaftNode => {
@@ -30,7 +32,12 @@ function lateBound(id: NodeId): RaftHttpNode {
     showLog: () => node().showLog(),
     addEntries: (commands) => node().addEntries(commands),
     handleRequestVote: (args) => node().handleRequestVote(args),
-    handleAppendEntries: (args) => node().handleAppendEntries(args),
+    handleAppendEntries: (args) => {
+      if (args.entries.length > 0) {
+        appendBatches.push(args.entries.length);
+      }
+      return node().handleAppendEntries(args);
+    },
   };
 }
 
@@ -141,7 +148,7 @@ describe("HTTP API over a real 3-node cluster", () => {
       assert.deepEqual(await logResponse.json(), {
         entries: commands.map((command, i) => ({ index: i + 1, term: leader.currentTerm, command })),
         commitIndex: 3,
-        lastApplied: 0,
+        lastApplied: 3,
       });
     }
   });
@@ -167,5 +174,21 @@ describe("HTTP API over a real 3-node cluster", () => {
   it("returns 404 for unknown routes", async () => {
     const response = await fetch(new URL("/nope", urlOf("n1")));
     assert.equal(response.status, 404);
+  });
+
+  it("splits a client batch when AppendEntries metadata would exceed the HTTP batch size", async () => {
+    const leader = (await Promise.all(ids.map(fetchStatus))).find((status) => status.role === Role.Leader)!;
+    const half = Math.floor((maxJsonBodyBytes - JSON.stringify({ commands: ["", ""] }).length) / 2);
+    const commands = ["a".repeat(half), "b".repeat(half)];
+    appendBatches.length = 0;
+    const response = await postJson(leader.id, "/entries", { commands });
+    assert.equal(response.status, 202);
+    await response.json();
+    await waitFor(async () => (await Promise.all(ids.map(fetchStatus))).every((s) => s.lastApplied === 5) || undefined);
+    assert.ok(appendBatches.length >= 4);
+    assert.ok(appendBatches.every((size) => size === 1));
+    for (const id of ids) {
+      assert.deepEqual(nodes.get(id)!.showLog().entries.slice(-2).map(({ command }) => command), commands);
+    }
   });
 });

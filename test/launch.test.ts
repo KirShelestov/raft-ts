@@ -123,7 +123,12 @@ describe("Launching two configured nodes in separate processes", () => {
       });
       assert.equal(added.status, 202);
       await added.json();
-      await waitFor(async () => (await statuses()).every((status) => status.commitIndex === 2) || undefined);
+      await waitFor(async () => (await statuses()).every((status) => status.lastApplied === 2) || undefined);
+      for (const { id } of members) {
+        await waitFor(() => output.includes(
+          `[${id}] state machine applied index=1 term=${beforeRestart.currentTerm} result='survive restart'`,
+        ) || undefined);
+      }
       await stopNodes();
 
       let existingFile: string | undefined;

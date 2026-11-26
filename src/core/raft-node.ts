@@ -1,4 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
+import { inspect } from "node:util";
 import { LeaderState } from "./leader-state.js";
 import { silentLogger, type Logger } from "./logger.js";
 import type {
@@ -137,8 +138,9 @@ export class RaftNode {
       ...this.state.log.toArray(),
       ...commands.map((command) => ({ term, command })),
     ]);
-    this.advanceCommitIndex();
-    this.replicateToPeers();
+    if (this.peers.length === 0) {
+      this.advanceCommitIndex();
+    }
     return { firstIndex, lastIndex: this.state.log.lastIndex, term };
   }
 
@@ -183,8 +185,7 @@ export class RaftNode {
         ...incoming.slice(conflict),
       ]);
     }
-    this.commitIndex = Math.max(this.commitIndex,
-      Math.min(args.leaderCommit, args.prevLogIndex + incoming.length));
+    this.commitUpTo(Math.min(args.leaderCommit, args.prevLogIndex + incoming.length));
     return this.appendResult(true);
   }
 
@@ -295,12 +296,14 @@ export class RaftNode {
   }
 
   private replicateToPeers(): void {
+    // Retries in this round only carry entries already present at the tick.
+    const lastLogIndex = this.state.log.lastIndex;
     for (const peer of this.peers) {
-      void this.replicateToPeer(peer);
+      void this.replicateToPeer(peer, lastLogIndex);
     }
   }
 
-  private async replicateToPeer(peer: NodeId): Promise<void> {
+  private async replicateToPeer(peer: NodeId, lastLogIndex: LogIndex): Promise<void> {
     const progress = this.leaderState;
     if (!this.running || progress === null || this.replicationInFlight.get(peer) === progress) {
       return;
@@ -314,8 +317,8 @@ export class RaftNode {
           leaderId: this.id,
           prevLogIndex,
           prevLogTerm: this.state.log.requireTermAt(prevLogIndex),
-          entries: this.state.log.entriesFrom(prevLogIndex + 1),
-          leaderCommit: this.commitIndex,
+          entries: this.state.log.entriesFrom(prevLogIndex + 1, lastLogIndex),
+          leaderCommit: Math.min(this.commitIndex, lastLogIndex),
         };
         const result = await this.transport.appendEntries(peer, args);
         if (!this.running || this.observeTerm(result.term) || this.leaderState !== progress
@@ -328,7 +331,8 @@ export class RaftNode {
         }
         progress.acknowledge(peer, prevLogIndex + args.entries.length);
         this.advanceCommitIndex();
-        if (progress.nextIndexFor(peer) > this.state.log.lastIndex && args.leaderCommit === this.commitIndex) {
+        if (progress.nextIndexFor(peer) > lastLogIndex
+          && args.leaderCommit === Math.min(this.commitIndex, lastLogIndex)) {
           return;
         }
       }
@@ -351,9 +355,23 @@ export class RaftNode {
       }
       const replicated = 1 + this.peers.filter((peer) => progress.matchIndexFor(peer) >= index).length;
       if (this.isMajority(replicated)) {
-        this.commitIndex = index;
+        this.commitUpTo(index);
         return;
       }
+    }
+  }
+
+  private commitUpTo(index: LogIndex): void {
+    this.commitIndex = Math.max(this.commitIndex, index);
+    if (this.lastApplied === this.commitIndex) {
+      return;
+    }
+    for (const { term, command } of this.state.log.entriesFrom(this.lastApplied + 1, this.commitIndex)) {
+      // The demo state machine echoes the command as text.
+      const result = inspect(command, { breakLength: Infinity, customInspect: false, maxStringLength: 200 });
+      const appliedIndex = this.lastApplied + 1;
+      this.logger.info(`state machine applied index=${appliedIndex} term=${term} result=${result}`);
+      this.lastApplied = appliedIndex;
     }
   }
 
