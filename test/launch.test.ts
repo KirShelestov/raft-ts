@@ -121,7 +121,7 @@ describe("Launching two configured nodes in separate processes", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ commands: ["survive restart", { value: 42 }] }),
       });
-      assert.equal(added.status, 202);
+      assert.equal(added.status, 200);
       await added.json();
       await waitFor(async () => (await statuses()).every((status) => status.lastApplied === 2) || undefined);
       for (const { id } of members) {
@@ -157,7 +157,7 @@ describe("Launching two configured nodes in separate processes", () => {
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ commands: ["new term"] }),
         });
-        assert.equal(added.status, 202);
+        assert.equal(added.status, 200);
         await added.json();
         await waitFor(async () => (await statuses()).every((status) => status.commitIndex === 3) || undefined);
         for (const member of members) {

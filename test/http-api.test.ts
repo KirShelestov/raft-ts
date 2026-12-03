@@ -30,7 +30,7 @@ function lateBound(id: NodeId): RaftHttpNode {
   return {
     status: () => node().status(),
     showLog: () => node().showLog(),
-    addEntries: (commands) => node().addEntries(commands),
+    submitEntries: (commands) => node().submitEntries(commands),
     handleRequestVote: (args) => node().handleRequestVote(args),
     handleAppendEntries: (args) => {
       if (args.entries.length > 0) {
@@ -131,13 +131,19 @@ describe("HTTP API over a real 3-node cluster", () => {
     assert.equal(response.status, 400);
   });
 
-  it("accepts a batch through REST and exposes the replicated log on all nodes", async () => {
+  it("returns applied results through REST and exposes the replicated log on all nodes", async () => {
     const statuses = await Promise.all(ids.map(fetchStatus));
     const leader = statuses.find((status) => status.role === Role.Leader)!;
     const commands = ["hello", { action: "example", value: 42 }, null];
     const response = await postJson(leader.id, "/entries", { commands });
-    assert.equal(response.status, 202);
-    assert.deepEqual(await response.json(), { firstIndex: 1, lastIndex: 3, term: leader.currentTerm });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), {
+      firstIndex: 1,
+      lastIndex: 3,
+      term: leader.currentTerm,
+      results: ["'hello'", "{ action: 'example', value: 42 }", "null"],
+    });
+    assert.equal(nodes.get(leader.id)!.status().lastApplied, 3);
     await waitFor(async () => {
       const current = await Promise.all(ids.map(fetchStatus));
       return current.every((s) => s.commitIndex === 3) || undefined;
@@ -182,7 +188,7 @@ describe("HTTP API over a real 3-node cluster", () => {
     const commands = ["a".repeat(half), "b".repeat(half)];
     appendBatches.length = 0;
     const response = await postJson(leader.id, "/entries", { commands });
-    assert.equal(response.status, 202);
+    assert.equal(response.status, 200);
     await response.json();
     await waitFor(async () => (await Promise.all(ids.map(fetchStatus))).every((s) => s.lastApplied === 5) || undefined);
     assert.ok(appendBatches.length >= 4);

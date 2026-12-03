@@ -33,6 +33,27 @@ export class NotLeaderError extends Error {
   }
 }
 
+export class ApplyTimeoutError extends Error {
+  constructor() {
+    super("Timed out waiting for log entries to be applied");
+  }
+}
+
+interface AddedBatch {
+  readonly firstIndex: LogIndex;
+  readonly lastIndex: LogIndex;
+  readonly term: Term;
+}
+
+interface AppliedBatch extends AddedBatch {
+  readonly results: readonly string[];
+}
+
+interface PendingApply {
+  accept(result: string): void;
+  fail(error: unknown): void;
+}
+
 export class RaftNode {
   readonly id: NodeId;
   private readonly peers: readonly NodeId[];
@@ -51,6 +72,8 @@ export class RaftNode {
   private leaderState: LeaderState | null = null;
   private votesReceived = new Set<NodeId>();
   private readonly replicationInFlight = new Map<NodeId, LeaderState>();
+  // Keyed by the next result each client is waiting for.
+  private readonly pendingApplies = new Map<LogIndex, PendingApply>();
 
   constructor(options: RaftNodeOptions) {
     if (options.peers.includes(options.id)) {
@@ -98,6 +121,7 @@ export class RaftNode {
     this.running = false;
     this.electionTimer.stop();
     this.heartbeatTimer.stop();
+    this.rejectPendingApplies(null);
     this.logger.info("stopped");
   }
 
@@ -125,7 +149,50 @@ export class RaftNode {
     };
   }
 
-  addEntries(commands: readonly unknown[]): { firstIndex: LogIndex; lastIndex: LogIndex; term: Term } {
+  addEntries(commands: readonly unknown[]): AddedBatch {
+    const batch = this.appendLocal(commands);
+    this.commitIfAlone();
+    return batch;
+  }
+
+  async submitEntries(commands: readonly unknown[]): Promise<AppliedBatch> {
+    const batch = this.appendLocal(commands);
+
+    return new Promise((resolve, reject) => {
+      const results: string[] = [];
+      let nextIndex = batch.firstIndex;
+      const timeout = setTimeout(() => pending.fail(new ApplyTimeoutError()), 5_000);
+
+      const pending: PendingApply = {
+        accept: (result) => {
+          this.pendingApplies.delete(nextIndex);
+          results.push(result);
+          if (nextIndex === batch.lastIndex) {
+            clearTimeout(timeout);
+            resolve({ ...batch, results });
+          } else {
+            nextIndex++;
+            this.pendingApplies.set(nextIndex, pending);
+          }
+        },
+        fail: (error) => {
+          this.pendingApplies.delete(nextIndex);
+          clearTimeout(timeout);
+          reject(error);
+        },
+      };
+
+      // A single node applies the batch synchronously, so register first.
+      this.pendingApplies.set(nextIndex, pending);
+      try {
+        this.commitIfAlone();
+      } catch (error) {
+        pending.fail(error);
+      }
+    });
+  }
+
+  private appendLocal(commands: readonly unknown[]): AddedBatch {
     if (!this.running || this.role !== Role.Leader) {
       throw new NotLeaderError(this.leaderId);
     }
@@ -138,10 +205,20 @@ export class RaftNode {
       ...this.state.log.toArray(),
       ...commands.map((command) => ({ term, command })),
     ]);
+    return { firstIndex, lastIndex: this.state.log.lastIndex, term };
+  }
+
+  private commitIfAlone(): void {
     if (this.peers.length === 0) {
       this.advanceCommitIndex();
     }
-    return { firstIndex, lastIndex: this.state.log.lastIndex, term };
+  }
+
+  private rejectPendingApplies(leaderId: NodeId | null): void {
+    const error = new NotLeaderError(leaderId);
+    for (const pending of this.pendingApplies.values()) {
+      pending.fail(error);
+    }
   }
 
   handleRequestVote(args: RequestVoteArgs): RequestVoteResult {
@@ -281,6 +358,7 @@ export class RaftNode {
     this.votesReceived.clear();
     this.heartbeatTimer.stop();
     if (previousRole === Role.Leader) {
+      this.rejectPendingApplies(this.leaderId);
       this.resetElectionTimer();
     }
     if (previousRole !== Role.Follower) {
@@ -372,6 +450,7 @@ export class RaftNode {
       const appliedIndex = this.lastApplied + 1;
       this.logger.info(`state machine applied index=${appliedIndex} term=${term} result=${result}`);
       this.lastApplied = appliedIndex;
+      this.pendingApplies.get(appliedIndex)?.accept(result);
     }
   }
 
