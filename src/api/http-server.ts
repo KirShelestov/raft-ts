@@ -1,20 +1,24 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { ApplyTimeoutError, NotLeaderError, type RaftNode } from "../core/raft-node.js";
-import { InvalidMessageError } from "../codec/validation.js";
+import { InvalidMessageError, parseJson } from "../codec/validation.js";
 import { parseAppendEntriesArgs, parseRequestVoteArgs } from "../rpc/codec.js";
 import { maxAppendEntriesBodyBytes, maxJsonBodyBytes } from "../rpc/limits.js";
-import { parseCommands } from "./codec.js";
+import { parseCommands, parseQueryKey, parseQueryWrite, QueryValidationError } from "./codec.js";
 import { RaftRoutes } from "../rpc/routes.js";
 
-export type RaftHttpNode = Pick<RaftNode, "status" | "handleRequestVote" | "handleAppendEntries" | "showLog" | "submitEntries">;
+export type RaftHttpNode = Pick<RaftNode, "status" | "handleRequestVote" | "handleAppendEntries" | "showLog"
+  | "submitEntries" | "getValue" | "setValue" | "showKeyValueLog">;
 
-type RouteHandler = (body: unknown) => unknown;
+type RouteHandler = (body: unknown, query: URLSearchParams) => unknown;
 
 export function createHttpServer(node: RaftHttpNode): Server {
   const routes = new Map<string, RouteHandler>([
     ["GET /status", () => node.status()],
-    ["GET /log", () => node.showLog()],
+    ["GET /log", () => node.showKeyValueLog()],
+    ["GET /raft/log", () => node.showLog()],
     ["POST /entries", (body) => node.submitEntries(parseCommands(body))],
+    ["POST /query", (body) => node.setValue(parseQueryWrite(body))],
+    ["GET /query", (_body, query) => node.getValue(parseQueryKey(query))],
     [`POST ${RaftRoutes.requestVote}`, (body) => node.handleRequestVote(parseRequestVoteArgs(body))],
     [`POST ${RaftRoutes.appendEntries}`, (body) => node.handleAppendEntries(parseAppendEntriesArgs(body))],
   ]);
@@ -29,16 +33,19 @@ async function handleRequest(
   request: IncomingMessage,
   response: ServerResponse,
 ): Promise<void> {
-  const { pathname } = new URL(request.url ?? "/", "http://localhost");
+  const { pathname, searchParams } = new URL(request.url ?? "/", "http://localhost");
   const handler = routes.get(`${request.method} ${pathname}`);
   if (handler === undefined) {
     sendJson(response, 404, { error: `Route ${request.method} ${pathname} not found` });
     return;
   }
+  if (request.method === "GET" && pathname === "/query") {
+    response.setHeader("cache-control", "no-store");
+  }
   try {
     const maxBodyBytes = pathname === RaftRoutes.appendEntries ? maxAppendEntriesBodyBytes : maxJsonBodyBytes;
     const body = request.method === "POST" ? await readJsonBody(request, maxBodyBytes) : undefined;
-    sendJson(response, 200, await handler(body));
+    sendJson(response, 200, await handler(body, searchParams));
   } catch (error) {
     if (error instanceof NotLeaderError) {
       sendJson(response, 409, { error: error.message, leaderId: error.leaderId });
@@ -48,7 +55,15 @@ async function handleRequest(
       sendJson(response, 503, { error: error.message });
       return;
     }
+    if (error instanceof QueryValidationError) {
+      sendJson(response, 422, { detail: [{ loc: error.loc, msg: error.message, type: error.type }] });
+      return;
+    }
     if (error instanceof InvalidMessageError) {
+      if (pathname === "/query") {
+        sendJson(response, 422, { detail: [{ loc: ["body"], msg: error.message, type: "value_error" }] });
+        return;
+      }
       sendJson(response, 400, { error: error.message });
       return;
     }
@@ -67,11 +82,7 @@ async function readJsonBody(request: IncomingMessage, maxBodyBytes: number): Pro
     }
     chunks.push(buffer);
   }
-  try {
-    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
-  } catch {
-    throw new InvalidMessageError("Request body must be valid JSON");
-  }
+  return parseJson(Buffer.concat(chunks).toString("utf8"));
 }
 
 function sendJson(response: ServerResponse, statusCode: number, payload: unknown): void {

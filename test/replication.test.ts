@@ -30,21 +30,23 @@ describe("log replication", () => {
     node.start();
     t.mock.timers.tick(fastTiming.electionTimeoutMinMs);
     await nextTurn();
-    assert.deepEqual(requests.map(({ entries }) => entries), [[]]);
+    const noop = { term: node.status().currentTerm, kind: "noop", command: null };
+    assert.deepEqual(requests.map(({ entries }) => entries), [[noop]]);
     assert.ok(acknowledgeHeartbeat);
 
     node.addEntries(["first"]);
     node.addEntries(["second"]);
-    assert.deepEqual(storage.load().log.map(({ command }) => command), ["first", "second"]);
+    assert.deepEqual(storage.load().log.map(({ command }) => command), [null, "first", "second"]);
     assert.equal(node.status().lastApplied, 0);
     acknowledgeHeartbeat({ term: node.status().currentTerm, success: true });
     await nextTurn();
-    assert.equal(requests.length, 1);
+    assert.deepEqual(requests.map(({ entries }) => entries), [[noop], []]);
+    assert.equal(requests[1]?.leaderCommit, 1);
 
     t.mock.timers.tick(fastTiming.heartbeatIntervalMs);
     await nextTurn();
-    assert.deepEqual(requests[1]?.entries.map(({ command }) => command), ["first", "second"]);
-    assert.equal(node.status().lastApplied, 2);
+    assert.deepEqual(requests[2]?.entries.map(({ command }) => command), ["first", "second"]);
+    assert.equal(node.status().lastApplied, 3);
   });
 
   it("commits a batch on every node and rejects follower writes", async (t) => {
@@ -53,10 +55,12 @@ describe("log replication", () => {
     const leader = cluster.node((await cluster.waitForLeader()).id);
     const follower = cluster.node(cluster.ids.find((id) => id !== leader.id)!);
     assert.throws(() => follower.addEntries(["no"]), NotLeaderError);
+    const firstIndex = leader.status().lastLogIndex + 1;
+    const lastIndex = firstIndex + 2;
     assert.deepEqual(leader.addEntries(["a", { value: 2 }, null]), {
-      firstIndex: 1, lastIndex: 3, term: leader.status().currentTerm,
+      firstIndex, lastIndex, term: leader.status().currentTerm,
     });
-    await waitFor(() => cluster.statuses().every((s) => s.commitIndex === 3) || undefined);
+    await waitFor(() => cluster.statuses().every((s) => s.commitIndex === lastIndex) || undefined);
     for (const id of cluster.ids) {
       assert.deepEqual(cluster.node(id).showLog(), leader.showLog());
     }
@@ -68,32 +72,35 @@ describe("log replication", () => {
     const leader = cluster.node((await cluster.waitForLeader()).id);
     const lagging = cluster.ids.find((id) => id !== leader.id)!;
     cluster.crash(lagging);
-    leader.addEntries(["a", "b"]);
-    await waitFor(() => leader.status().commitIndex === 2 || undefined);
+    const { lastIndex } = leader.addEntries(["a", "b"]);
+    await waitFor(() => leader.status().commitIndex === lastIndex || undefined);
     cluster.restart(lagging);
-    await waitFor(() => cluster.node(lagging).status().commitIndex === 2 || undefined);
+    await waitFor(() => cluster.node(lagging).status().commitIndex === lastIndex || undefined);
     cluster.crash(lagging);
     const restored = cluster.restart(lagging);
     assert.deepEqual(restored.showLog().entries, leader.showLog().entries);
-    await waitFor(() => restored.status().commitIndex === 2 || undefined);
+    await waitFor(() => restored.status().commitIndex === lastIndex || undefined);
   });
 
   it("does not commit without quorum and replaces an isolated leader's conflicting suffix", async (t) => {
     const cluster = TestCluster.ofSize(3);
     t.after(() => cluster.shutdown());
     const oldLeader = cluster.node((await cluster.waitForLeader()).id);
-    oldLeader.addEntries(["committed"]);
-    await waitFor(() => cluster.statuses().every((s) => s.commitIndex === 1) || undefined);
+    const committed = oldLeader.addEntries(["committed"]);
+    await waitFor(() => cluster.statuses().every((s) => s.commitIndex === committed.lastIndex) || undefined);
     cluster.network.isolate(oldLeader.id);
-    oldLeader.addEntries(["discard"]);
+    const discarded = oldLeader.addEntries(["discard"]);
     const majority = cluster.ids.filter((id) => id !== oldLeader.id);
     const newLeader = cluster.node((await cluster.waitForLeader(majority)).id);
-    assert.equal(oldLeader.status().commitIndex, 1);
-    assert.equal(oldLeader.status().lastApplied, 1);
-    newLeader.addEntries(["replacement", "tail"]);
-    await waitFor(() => newLeader.status().commitIndex === 3 || undefined);
+    assert.equal(oldLeader.status().commitIndex, committed.lastIndex);
+    assert.equal(oldLeader.status().lastApplied, committed.lastIndex);
+    assert.deepEqual(newLeader.showLog().entries[discarded.firstIndex - 1], {
+      index: discarded.firstIndex, term: newLeader.status().currentTerm, kind: "noop", command: null,
+    });
+    const { lastIndex } = newLeader.addEntries(["replacement", "tail"]);
+    await waitFor(() => newLeader.status().commitIndex === lastIndex || undefined);
     cluster.network.heal(oldLeader.id);
-    await waitFor(() => cluster.statuses().every((s) => s.commitIndex === 3) || undefined);
+    await waitFor(() => cluster.statuses().every((s) => s.commitIndex === lastIndex) || undefined);
     assert.deepEqual(oldLeader.showLog().entries, newLeader.showLog().entries);
     assert.equal(oldLeader.status().role, Role.Follower);
   });
@@ -104,26 +111,40 @@ describe("log replication", () => {
     t.after(() => node.stop());
     node.start();
     await waitFor(() => node.status().role === Role.Leader || undefined);
-    node.addEntries(["one"]);
-    assert.equal(node.status().commitIndex, 1);
-    assert.equal(node.status().lastApplied, 1);
+    const { firstIndex, lastIndex } = node.addEntries(["one"]);
+    assert.equal(firstIndex, 2);
+    assert.equal(node.status().commitIndex, lastIndex);
+    assert.equal(node.status().lastApplied, lastIndex);
     node.stop();
     assert.throws(() => node.addEntries(["two"]), NotLeaderError);
   });
 
-  it("commits older-term entries only after an entry from the current term reaches quorum", async (t) => {
+  it("commits older-term entries once the new leader's NoOp reaches quorum", async (t) => {
+    const acknowledgements = new Map<string, (result: AppendEntriesResult) => void>();
+    const requests: AppendEntriesArgs[] = [];
     const node = new RaftNode({ id: "n1", peers: ["n2", "n3"], timing: fastTiming,
       storage: new MemoryStateStorage({ currentTerm: 2, votedFor: null, log: [{ term: 1, command: "old" }] }),
       transport: {
         requestVote: async (_peer, args) => ({ term: args.term, voteGranted: true }),
-        appendEntries: async (_peer, args) => ({ term: args.term, success: true }),
+        appendEntries: async (peer, args) => {
+          if (args.entries.length === 0) {
+            return { term: args.term, success: true };
+          }
+          requests.push(args);
+          return new Promise((resolve) => acknowledgements.set(peer, resolve));
+        },
       } });
     t.after(() => node.stop());
     node.start();
-    await waitFor(() => node.status().leaderState?.matchIndex["n2"] === 1 || undefined);
+    const acknowledge = await waitFor(() => acknowledgements.get("n2"));
+    const term = node.status().currentTerm;
+    assert.equal(requests[0]?.prevLogIndex, 1);
+    assert.deepEqual(requests[0]?.entries, [{ term, kind: "noop", command: null }]);
     assert.equal(node.status().commitIndex, 0);
-    node.addEntries(["new"]);
+    assert.equal(node.status().lastApplied, 0);
+    acknowledge({ term, success: true });
     await waitFor(() => node.status().commitIndex === 2 || undefined);
+    assert.equal(node.status().lastApplied, 2);
   });
 
   it("ignores successful replies from a previous leadership term", async (t) => {
@@ -160,9 +181,10 @@ describe("log replication", () => {
       leader.addEntries([index]);
       await delay(1);
     }
-    await waitFor(() => cluster.statuses().every((s) => s.commitIndex === 30) || undefined);
+    const { lastLogIndex } = leader.status();
+    await waitFor(() => cluster.statuses().every((s) => s.commitIndex === lastLogIndex) || undefined);
     for (const id of cluster.ids) {
-      assert.deepEqual(cluster.node(id).showLog().entries.map((e) => e.command),
+      assert.deepEqual(cluster.node(id).showLog().entries.slice(-30).map((e) => e.command),
         Array.from({ length: 30 }, (_, i) => i));
     }
   });

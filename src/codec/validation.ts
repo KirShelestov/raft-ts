@@ -1,10 +1,51 @@
-import type { LogEntry } from "../core/types.js";
+import type { KeyValue, LogEntry } from "../core/types.js";
 
 export class InvalidMessageError extends Error {
   override readonly name = "InvalidMessageError";
 }
 
 export type Fields = Readonly<Record<string, unknown>>;
+
+export function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text, (_key, value: unknown) => {
+      if (typeof value !== "number") {
+        return value;
+      }
+      if (!Number.isFinite(value)) {
+        throw new InvalidMessageError("JSON numbers must be finite");
+      }
+      // JSON.stringify sends -0 as 0. Normalize before storing or applying it.
+      return value === 0 ? 0 : value;
+    });
+  } catch (error) {
+    if (error instanceof InvalidMessageError) {
+      throw error;
+    }
+    throw new InvalidMessageError("Request body must be valid JSON");
+  }
+}
+
+export function isKeyValueValue(value: unknown): value is KeyValue["value"] {
+  if (typeof value === "boolean") {
+    return false;
+  }
+  const pending = [value];
+  while (pending.length > 0) {
+    const item = pending.pop();
+    if (item === null || typeof item === "string" || typeof item === "boolean"
+      || (typeof item === "number" && Number.isFinite(item))) {
+      continue;
+    }
+    if (typeof item !== "object" || (!Array.isArray(item) && Object.getPrototypeOf(item) !== Object.prototype)) {
+      return false;
+    }
+    for (const nested of Object.values(item)) {
+      pending.push(nested);
+    }
+  }
+  return true;
+}
 
 export function asFields(value: unknown, what: string): Fields {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
@@ -50,6 +91,26 @@ export function parseLogEntries(value: unknown, key = "entries"): LogEntry[] {
     if (!("command" in fields)) {
       throw new InvalidMessageError(`${key}[${position}] must contain "command"`);
     }
-    return { term: readNonNegativeInteger(fields, "term"), command: fields["command"] };
+    const term = readNonNegativeInteger(fields, "term");
+    const command = fields["command"];
+    const kind = fields["kind"];
+    if (kind === undefined) {
+      return { term, command };
+    }
+    if (kind === "noop" && command === null) {
+      return { term, kind, command };
+    }
+    if (kind === "kv-get" && typeof command === "string") {
+      return { term, kind, command };
+    }
+    if (kind === "kv-set") {
+      const payload = asFields(command, `${key}[${position}].command`);
+      const name = payload["key"];
+      const value = payload["value"];
+      if (typeof name === "string" && isKeyValueValue(value)) {
+        return { term, kind, command: { key: name, value } };
+      }
+    }
+    throw new InvalidMessageError(`${key}[${position}] must contain a valid log command`);
   });
 }

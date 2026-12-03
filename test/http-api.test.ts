@@ -30,7 +30,10 @@ function lateBound(id: NodeId): RaftHttpNode {
   return {
     status: () => node().status(),
     showLog: () => node().showLog(),
+    showKeyValueLog: () => node().showKeyValueLog(),
     submitEntries: (commands) => node().submitEntries(commands),
+    setValue: (entry) => node().setValue(entry),
+    getValue: (key) => node().getValue(key),
     handleRequestVote: (args) => node().handleRequestVote(args),
     handleAppendEntries: (args) => {
       if (args.entries.length > 0) {
@@ -105,12 +108,16 @@ describe("HTTP API over a real 3-node cluster", () => {
       const agreed = statuses.every(
         (status) => status.leaderId === candidate.id && status.currentTerm === candidate.currentTerm,
       );
-      return agreed ? candidate : undefined;
+      const replicated = candidate.peers.every(
+        (peer) => candidate.leaderState?.matchIndex[peer] === candidate.lastLogIndex,
+      );
+      return agreed && replicated ? candidate : undefined;
     });
     assert.ok(leader.leaderState);
     assert.deepEqual(Object.keys(leader.leaderState.nextIndex).sort(), [...leader.peers].sort());
-    assert.deepEqual(Object.values(leader.leaderState.nextIndex), [1, 1]);
-    assert.deepEqual(Object.values(leader.leaderState.matchIndex), [0, 0]);
+    assert.deepEqual(Object.values(leader.leaderState.nextIndex), leader.peers.map(() => leader.lastLogIndex + 1));
+    assert.deepEqual(Object.values(leader.leaderState.matchIndex), leader.peers.map(() => leader.lastLogIndex));
+    assert.ok(leader.lastLogIndex >= 1);
   });
 
   it("answers RequestVote over HTTP and refuses a stale candidate", async () => {
@@ -135,27 +142,36 @@ describe("HTTP API over a real 3-node cluster", () => {
     const statuses = await Promise.all(ids.map(fetchStatus));
     const leader = statuses.find((status) => status.role === Role.Leader)!;
     const commands = ["hello", { action: "example", value: 42 }, null];
+    const firstIndex = leader.lastLogIndex + 1;
+    const lastIndex = leader.lastLogIndex + commands.length;
     const response = await postJson(leader.id, "/entries", { commands });
     assert.equal(response.status, 200);
     assert.deepEqual(await response.json(), {
-      firstIndex: 1,
-      lastIndex: 3,
+      firstIndex,
+      lastIndex,
       term: leader.currentTerm,
       results: ["'hello'", "{ action: 'example', value: 42 }", "null"],
     });
-    assert.equal(nodes.get(leader.id)!.status().lastApplied, 3);
+    assert.equal(nodes.get(leader.id)!.status().lastApplied, lastIndex);
     await waitFor(async () => {
       const current = await Promise.all(ids.map(fetchStatus));
-      return current.every((s) => s.commitIndex === 3) || undefined;
+      return current.every((s) => s.commitIndex === lastIndex) || undefined;
     });
     for (const id of ids) {
-      const logResponse = await fetch(new URL("/log", urlOf(id)));
+      const logResponse = await fetch(new URL("/raft/log", urlOf(id)));
       assert.equal(logResponse.status, 200);
-      assert.deepEqual(await logResponse.json(), {
-        entries: commands.map((command, i) => ({ index: i + 1, term: leader.currentTerm, command })),
-        commitIndex: 3,
-        lastApplied: 3,
+      const log = await logResponse.json() as ReturnType<RaftNode["showLog"]>;
+      assert.equal(log.commitIndex, lastIndex);
+      assert.equal(log.lastApplied, lastIndex);
+      assert.deepEqual(log.entries[leader.lastLogIndex - 1], {
+        index: leader.lastLogIndex, term: leader.currentTerm, kind: "noop", command: null,
       });
+      assert.deepEqual(log.entries.slice(firstIndex - 1),
+        commands.map((command, i) => ({ index: firstIndex + i, term: leader.currentTerm, command })));
+
+      const clientLog = await fetch(new URL("/log", urlOf(id)));
+      assert.equal(clientLog.status, 200);
+      assert.deepEqual(await clientLog.json(), []);
     }
   });
 
@@ -165,16 +181,17 @@ describe("HTTP API over a real 3-node cluster", () => {
     const response = await postJson(follower.id, "/entries", { commands: ["rejected"] });
     assert.equal(response.status, 409);
     assert.equal((await response.json() as { leaderId: string }).leaderId, follower.leaderId);
-    assert.equal(nodes.get(follower.id)!.status().lastLogIndex, 3);
+    assert.equal(nodes.get(follower.id)!.status().lastLogIndex, follower.lastLogIndex);
   });
 
   it("rejects malformed add-entries requests without changing the log", async () => {
+    const { lastLogIndex } = await fetchStatus("n1");
     for (const body of [{}, { commands: [] }, { commands: "no" }, null, ["no"]]) {
       assert.equal((await postJson("n1", "/entries", body)).status, 400);
     }
     const response = await fetch(new URL("/entries", urlOf("n1")), { method: "POST", body: "{" });
     assert.equal(response.status, 400);
-    assert.equal(nodes.get("n1")!.status().lastLogIndex, 3);
+    assert.equal(nodes.get("n1")!.status().lastLogIndex, lastLogIndex);
   });
 
   it("returns 404 for unknown routes", async () => {
@@ -189,12 +206,35 @@ describe("HTTP API over a real 3-node cluster", () => {
     appendBatches.length = 0;
     const response = await postJson(leader.id, "/entries", { commands });
     assert.equal(response.status, 200);
-    await response.json();
-    await waitFor(async () => (await Promise.all(ids.map(fetchStatus))).every((s) => s.lastApplied === 5) || undefined);
+    const { lastIndex } = await response.json() as { lastIndex: number };
+    assert.equal(lastIndex, leader.lastLogIndex + commands.length);
+    await waitFor(async () => (await Promise.all(ids.map(fetchStatus))).every((s) => s.lastApplied === lastIndex) || undefined);
     assert.ok(appendBatches.length >= 4);
     assert.ok(appendBatches.every((size) => size === 1));
     for (const id of ids) {
       assert.deepEqual(nodes.get(id)!.showLog().entries.slice(-2).map(({ command }) => command), commands);
+    }
+  });
+
+  it("replicates typed KV entries over HTTP without exposing read entries in /log", async () => {
+    const leader = (await Promise.all(ids.map(fetchStatus))).find((status) => status.role === Role.Leader)!;
+    const entry = { key: "color", value: ["blue", { active: true }] };
+    const write = await postJson(leader.id, "/query", entry);
+    assert.equal(write.status, 200);
+    assert.deepEqual(await write.json(), entry);
+    const read = await fetch(new URL("/query?key=color", urlOf(leader.id)));
+    assert.equal(read.status, 200);
+    assert.deepEqual(await read.json(), entry);
+
+    const appliedIndex = nodes.get(leader.id)!.status().lastApplied;
+    await waitFor(() => ids.every((id) => nodes.get(id)!.status().lastApplied >= appliedIndex) || undefined);
+    for (const id of ids) {
+      assert.deepEqual(nodes.get(id)!.showLog().entries.slice(-2).map(({ kind, command }) => ({ kind, command })), [
+        { kind: "kv-set", command: entry }, { kind: "kv-get", command: entry.key },
+      ]);
+      const log = await fetch(new URL("/log", urlOf(id)));
+      assert.equal(log.status, 200);
+      assert.deepEqual(await log.json(), [entry]);
     }
   });
 });
