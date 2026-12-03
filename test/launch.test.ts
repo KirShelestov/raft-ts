@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import type { ClusterMember } from "../src/config/cluster-config.js";
+import type { RaftNode } from "../src/core/raft-node.js";
 import type { NodeStatus } from "../src/core/status.js";
 import { Role } from "../src/core/types.js";
 import { waitFor } from "./support/wait.js";
@@ -74,6 +75,12 @@ describe("Launching two configured nodes in separate processes", () => {
         return await response.json() as NodeStatus;
       }));
 
+      const readLog = async (url: string): Promise<ReturnType<RaftNode["showLog"]>> => {
+        const response = await fetch(new URL("/raft/log", url));
+        assert.equal(response.status, 200);
+        return await response.json() as ReturnType<RaftNode["showLog"]>;
+      };
+
       const waitForLeader = async (minTerm = 1): Promise<NodeStatus> => {
         try {
           return await waitFor(async () => {
@@ -100,7 +107,11 @@ describe("Launching two configured nodes in separate processes", () => {
       startNodes();
       const leader = await waitForLeader();
       await delay(900);
-      assert.deepEqual(await waitForLeader(), leader);
+      const settledLeader = await waitForLeader();
+      assert.equal(settledLeader.id, leader.id);
+      assert.equal(settledLeader.currentTerm, leader.currentTerm);
+      assert.ok(settledLeader.lastLogIndex >= 1);
+      assert.equal(settledLeader.lastApplied, settledLeader.lastLogIndex);
       assert.match(output, new RegExp(`storage=${storage}, cluster size=2, quorum=2`));
 
       const target = members[0];
@@ -109,7 +120,8 @@ describe("Launching two configured nodes in separate processes", () => {
       const response = await fetch(new URL("/raft/request-vote", target.url), {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ term: higherTerm, candidateId: "n2", lastLogIndex: 0, lastLogTerm: 0 }),
+        body: JSON.stringify({ term: higherTerm, candidateId: "n2",
+          lastLogIndex: settledLeader.lastLogIndex, lastLogTerm: settledLeader.lastLogTerm }),
         signal: AbortSignal.timeout(1000),
       });
       assert.equal(response.status, 200);
@@ -121,12 +133,15 @@ describe("Launching two configured nodes in separate processes", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ commands: ["survive restart", { value: 42 }] }),
       });
-      assert.equal(added.status, 202);
-      await added.json();
-      await waitFor(async () => (await statuses()).every((status) => status.lastApplied === 2) || undefined);
+      assert.equal(added.status, 200);
+      const batch = await added.json() as { firstIndex: number; lastIndex: number; term: number };
+      assert.equal(batch.firstIndex, beforeRestart.lastLogIndex + 1);
+      assert.equal(batch.lastIndex, batch.firstIndex + 1);
+      assert.equal(batch.term, beforeRestart.currentTerm);
+      await waitFor(async () => (await statuses()).every((status) => status.lastApplied === batch.lastIndex) || undefined);
       for (const { id } of members) {
         await waitFor(() => output.includes(
-          `[${id}] state machine applied index=1 term=${beforeRestart.currentTerm} result='survive restart'`,
+          `[${id}] state machine applied index=${batch.firstIndex} term=${batch.term} result='survive restart'`,
         ) || undefined);
       }
       await stopNodes();
@@ -146,10 +161,18 @@ describe("Launching two configured nodes in separate processes", () => {
 
       startNodes();
       const restarted = await waitForLeader();
+      await waitFor(async () => (await statuses()).every((status) => status.lastApplied === restarted.lastLogIndex)
+        || undefined);
       if (storage === "file") {
         assert.ok(restarted.currentTerm > beforeRestart.currentTerm);
-        for (const status of await statuses()) {
-          assert.equal(status.lastLogIndex, 2);
+        assert.ok(restarted.lastLogIndex > batch.lastIndex);
+        for (const { url } of members) {
+          const log = await readLog(url);
+          assert.deepEqual(log.entries.filter((entry) => entry.kind !== "noop").map(({ command }) => command),
+            ["survive restart", { value: 42 }]);
+          assert.deepEqual(log.entries.at(-1), {
+            index: restarted.lastLogIndex, term: restarted.currentTerm, kind: "noop", command: null,
+          });
         }
         const newLeader = members.find((member) => member.id === restarted.id)!;
         const added = await fetch(new URL("/entries", newLeader.url), {
@@ -157,18 +180,25 @@ describe("Launching two configured nodes in separate processes", () => {
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ commands: ["new term"] }),
         });
-        assert.equal(added.status, 202);
-        await added.json();
-        await waitFor(async () => (await statuses()).every((status) => status.commitIndex === 3) || undefined);
+        assert.equal(added.status, 200);
+        const { lastIndex } = await added.json() as { lastIndex: number };
+        assert.equal(lastIndex, restarted.lastLogIndex + 1);
+        await waitFor(async () => (await statuses()).every((status) => status.commitIndex === lastIndex) || undefined);
         for (const member of members) {
-          const response = await fetch(new URL("/log", member.url));
-          const log = await response.json() as { entries: { command: unknown }[] };
-          assert.deepEqual(log.entries.map((entry) => entry.command),
+          const log = await readLog(member.url);
+          assert.deepEqual(log.entries.filter((entry) => entry.kind !== "noop").map(({ command }) => command),
             ["survive restart", { value: 42 }, "new term"]);
         }
       } else {
         assert.ok(restarted.currentTerm < higherTerm);
-        assert.ok((await statuses()).every((status) => status.lastLogIndex === 0));
+        assert.ok(restarted.lastLogIndex >= 1);
+        for (const { url } of members) {
+          const log = await readLog(url);
+          assert.ok(log.entries.every((entry) => entry.kind === "noop"));
+          assert.deepEqual(log.entries.at(-1), {
+            index: restarted.lastLogIndex, term: restarted.currentTerm, kind: "noop", command: null,
+          });
+        }
         assert.equal(readFileSync(join(dataDir, "n1.json"), "utf8"), existingFile);
         assert.equal(existsSync(join(dataDir, "n2.json")), false);
       }

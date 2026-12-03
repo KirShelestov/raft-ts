@@ -10,7 +10,23 @@ export const Role = {
 
 export type Role = (typeof Role)[keyof typeof Role];
 
-export interface LogEntry {
-  readonly term: Term;
-  readonly command: unknown;
+export type JsonValue = string | number | boolean | null | JsonObject | readonly JsonValue[];
+
+export interface JsonObject {
+  readonly [key: string]: JsonValue;
 }
+
+export interface KeyValue {
+  readonly key: string;
+  readonly value: Exclude<JsonValue, boolean>;
+}
+
+export type KeyValueCommand =
+  | { readonly kind: "kv-set"; readonly command: KeyValue }
+  | { readonly kind: "kv-get"; readonly command: string };
+
+export type LogCommand = KeyValueCommand
+  | { readonly kind: "noop"; readonly command: null }
+  | { readonly kind?: undefined; readonly command: unknown };
+
+export type LogEntry = LogCommand & { readonly term: Term };

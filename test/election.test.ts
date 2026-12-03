@@ -80,6 +80,11 @@ describe("Leader election", () => {
     await delay(fastTiming.electionTimeoutMaxMs * 2);
     assert.equal(standalone.status().role, Role.Leader);
     assert.equal(standalone.status().currentTerm, 1);
+    assert.deepEqual(standalone.showLog(), {
+      entries: [{ index: 1, term: 1, kind: "noop", command: null }],
+      commitIndex: 1,
+      lastApplied: 1,
+    });
   });
 
   it("elects a new leader in a higher term after the leader is cut off", async () => {

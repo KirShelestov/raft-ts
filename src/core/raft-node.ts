@@ -1,5 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { inspect } from "node:util";
+import { KeyValueStateMachine } from "./key-value-state-machine.js";
 import { LeaderState } from "./leader-state.js";
 import { silentLogger, type Logger } from "./logger.js";
 import type {
@@ -15,7 +16,8 @@ import type { StateStorage } from "./storage.js";
 import { ElectionTimer, HeartbeatTimer } from "./timers.js";
 import { assertValidTiming, defaultTiming, type RaftTiming } from "./timing.js";
 import type { RaftTransport } from "./transport.js";
-import { Role, type LogEntry, type LogIndex, type NodeId, type Term } from "./types.js";
+import { Role, type KeyValue, type KeyValueCommand, type LogCommand, type LogEntry, type LogIndex,
+  type NodeId, type Term } from "./types.js";
 
 export interface RaftNodeOptions {
   readonly id: NodeId;
@@ -29,8 +31,31 @@ export interface RaftNodeOptions {
 
 export class NotLeaderError extends Error {
   constructor(readonly leaderId: NodeId | null) {
-    super("Entries can only be added to a running leader");
+    super("Client requests require a running leader");
   }
+}
+
+export class ApplyTimeoutError extends Error {
+  constructor() {
+    super("Timed out waiting for log entries to be applied");
+  }
+}
+
+interface AddedBatch {
+  readonly firstIndex: LogIndex;
+  readonly lastIndex: LogIndex;
+  readonly term: Term;
+}
+
+type ApplyResult = string | KeyValue;
+
+interface AppliedBatch<Result = ApplyResult> extends AddedBatch {
+  readonly results: readonly Result[];
+}
+
+interface PendingApply {
+  accept(result: ApplyResult): void;
+  fail(error: unknown): void;
 }
 
 export class RaftNode {
@@ -40,6 +65,7 @@ export class RaftNode {
   private readonly timing: RaftTiming;
   private readonly logger: Logger;
   private readonly state: PersistentState;
+  private readonly keyValue = new KeyValueStateMachine();
   private readonly electionTimer: ElectionTimer;
   private readonly heartbeatTimer: HeartbeatTimer;
 
@@ -51,6 +77,8 @@ export class RaftNode {
   private leaderState: LeaderState | null = null;
   private votesReceived = new Set<NodeId>();
   private readonly replicationInFlight = new Map<NodeId, LeaderState>();
+  // Keyed by the next result each client is waiting for.
+  private readonly pendingApplies = new Map<LogIndex, PendingApply>();
 
   constructor(options: RaftNodeOptions) {
     if (options.peers.includes(options.id)) {
@@ -84,6 +112,7 @@ export class RaftNode {
     this.leaderId = null;
     this.commitIndex = 0;
     this.lastApplied = 0;
+    this.keyValue.reset();
     this.leaderState = null;
     this.replicationInFlight.clear();
     this.votesReceived.clear();
@@ -98,6 +127,7 @@ export class RaftNode {
     this.running = false;
     this.electionTimer.stop();
     this.heartbeatTimer.stop();
+    this.rejectPendingApplies(null);
     this.logger.info("stopped");
   }
 
@@ -125,10 +155,84 @@ export class RaftNode {
     };
   }
 
-  addEntries(commands: readonly unknown[]): { firstIndex: LogIndex; lastIndex: LogIndex; term: Term } {
+  showKeyValueLog(): readonly KeyValue[] {
+    return this.state.log.toArray().flatMap((entry) => entry.kind === "kv-set" ? [entry.command] : []);
+  }
+
+  setValue(entry: KeyValue): Promise<KeyValue> {
+    return this.submitKeyValue({ kind: "kv-set", command: entry });
+  }
+
+  getValue(key: string): Promise<KeyValue> {
+    // A committed read confirms leadership and takes its place among concurrent writes.
+    return this.submitKeyValue({ kind: "kv-get", command: key });
+  }
+
+  addEntries(commands: readonly unknown[]): AddedBatch {
+    this.requireLeader();
+    const batch = this.appendLocal(commands.map((command) => ({ command })));
+    this.commitIfAlone();
+    return batch;
+  }
+
+  async submitEntries(commands: readonly unknown[]): Promise<AppliedBatch<string>> {
+    const batch = await this.submitCommands(commands.map((command) => ({ command })));
+    return { ...batch, results: batch.results.map(String) };
+  }
+
+  private async submitKeyValue(command: KeyValueCommand): Promise<KeyValue> {
+    const { results: [result] } = await this.submitCommands([command]);
+    if (typeof result !== "object") {
+      throw new Error("Expected a key-value application result");
+    }
+    return result;
+  }
+
+  private async submitCommands(commands: readonly LogCommand[]): Promise<AppliedBatch> {
+    this.requireLeader();
+    const batch = this.appendLocal(commands);
+
+    return new Promise((resolve, reject) => {
+      const results: ApplyResult[] = [];
+      let nextIndex = batch.firstIndex;
+      const timeout = setTimeout(() => pending.fail(new ApplyTimeoutError()), 5_000);
+
+      const pending: PendingApply = {
+        accept: (result) => {
+          this.pendingApplies.delete(nextIndex);
+          results.push(result);
+          if (nextIndex === batch.lastIndex) {
+            clearTimeout(timeout);
+            resolve({ ...batch, results });
+          } else {
+            nextIndex++;
+            this.pendingApplies.set(nextIndex, pending);
+          }
+        },
+        fail: (error) => {
+          this.pendingApplies.delete(nextIndex);
+          clearTimeout(timeout);
+          reject(error);
+        },
+      };
+
+      // A single node applies the batch synchronously, so register first.
+      this.pendingApplies.set(nextIndex, pending);
+      try {
+        this.commitIfAlone();
+      } catch (error) {
+        pending.fail(error);
+      }
+    });
+  }
+
+  private requireLeader(): void {
     if (!this.running || this.role !== Role.Leader) {
       throw new NotLeaderError(this.leaderId);
     }
+  }
+
+  private appendLocal(commands: readonly LogCommand[]): AddedBatch {
     if (commands.length === 0) {
       throw new RangeError("At least one command is required");
     }
@@ -136,12 +240,22 @@ export class RaftNode {
     const term = this.state.currentTerm;
     this.state.replaceLog([
       ...this.state.log.toArray(),
-      ...commands.map((command) => ({ term, command })),
+      ...commands.map((command) => ({ term, ...command })),
     ]);
+    return { firstIndex, lastIndex: this.state.log.lastIndex, term };
+  }
+
+  private commitIfAlone(): void {
     if (this.peers.length === 0) {
       this.advanceCommitIndex();
     }
-    return { firstIndex, lastIndex: this.state.log.lastIndex, term };
+  }
+
+  private rejectPendingApplies(leaderId: NodeId | null): void {
+    const error = new NotLeaderError(leaderId);
+    for (const pending of this.pendingApplies.values()) {
+      pending.fail(error);
+    }
   }
 
   handleRequestVote(args: RequestVoteArgs): RequestVoteResult {
@@ -264,12 +378,21 @@ export class RaftNode {
   }
 
   private becomeLeader(): void {
+    const leaderState = new LeaderState(this.peers, this.state.log.lastIndex);
+    try {
+      // Replicating a current-term entry commits the inherited prefix too.
+      this.appendLocal([{ kind: "noop", command: null }]);
+    } catch (error) {
+      this.logger.warn(`could not persist leader no-op: ${String(error)}`);
+      return;
+    }
     this.role = Role.Leader;
     this.leaderId = this.id;
     this.votesReceived.clear();
-    this.leaderState = new LeaderState(this.peers, this.state.log.lastIndex);
+    this.leaderState = leaderState;
     this.electionTimer.stop();
     this.logger.info(`became leader in term ${this.state.currentTerm}`);
+    this.commitIfAlone();
     this.heartbeatTimer.start();
   }
 
@@ -281,6 +404,7 @@ export class RaftNode {
     this.votesReceived.clear();
     this.heartbeatTimer.stop();
     if (previousRole === Role.Leader) {
+      this.rejectPendingApplies(this.leaderId);
       this.resetElectionTimer();
     }
     if (previousRole !== Role.Follower) {
@@ -327,6 +451,10 @@ export class RaftNode {
         }
         if (!result.success) {
           progress.backtrack(peer);
+          // A peer that lost acknowledged state cannot backtrack further.
+          if (progress.nextIndexFor(peer) === prevLogIndex + 1) {
+            return;
+          }
           continue;
         }
         progress.acknowledge(peer, prevLogIndex + args.entries.length);
@@ -366,12 +494,18 @@ export class RaftNode {
     if (this.lastApplied === this.commitIndex) {
       return;
     }
-    for (const { term, command } of this.state.log.entriesFrom(this.lastApplied + 1, this.commitIndex)) {
-      // The demo state machine echoes the command as text.
-      const result = inspect(command, { breakLength: Infinity, customInspect: false, maxStringLength: 200 });
+    const inspectOptions = { breakLength: Infinity, customInspect: false, maxStringLength: 200 };
+    for (const entry of this.state.log.entriesFrom(this.lastApplied + 1, this.commitIndex)) {
       const appliedIndex = this.lastApplied + 1;
-      this.logger.info(`state machine applied index=${appliedIndex} term=${term} result=${result}`);
+      if (entry.kind === "noop") {
+        this.lastApplied = appliedIndex;
+        continue;
+      }
+      const result = entry.kind === undefined ? inspect(entry.command, inspectOptions) : this.keyValue.apply(entry);
       this.lastApplied = appliedIndex;
+      this.pendingApplies.get(appliedIndex)?.accept(result);
+      const text = typeof result === "string" ? result : inspect(result, inspectOptions);
+      this.logger.info(`state machine applied index=${appliedIndex} term=${entry.term} result=${text}`);
     }
   }
 

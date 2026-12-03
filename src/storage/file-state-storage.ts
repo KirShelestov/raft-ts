@@ -1,8 +1,9 @@
-import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeSync } from "node:fs";
+import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { initialPersistentState, type PersistentStateSnapshot, type StateStorage } from "../core/storage.js";
 import {
   asFields,
+  parseJson,
   parseLogEntries,
   readNonNegativeInteger,
   readNullableNodeId,
@@ -23,14 +24,14 @@ export class FileStateStorage implements StateStorage {
       }
       throw error;
     }
-    return parsePersistentState(JSON.parse(raw));
+    return parsePersistentState(parseJson(raw));
   }
 
   save(state: PersistentStateSnapshot): void {
     const temporaryPath = `${this.filePath}.tmp`;
     const descriptor = openSync(temporaryPath, "w");
     try {
-      writeSync(descriptor, JSON.stringify(state));
+      writeFileSync(descriptor, JSON.stringify(state), "utf8");
       fsyncSync(descriptor);
     } finally {
       closeSync(descriptor);
