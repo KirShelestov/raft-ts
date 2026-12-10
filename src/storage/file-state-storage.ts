@@ -7,6 +7,7 @@ import {
   parseLogEntries,
   readNonNegativeInteger,
   readNullableNodeId,
+  stringifyJson,
 } from "../codec/validation.js";
 
 export class FileStateStorage implements StateStorage {
@@ -31,7 +32,7 @@ export class FileStateStorage implements StateStorage {
     const temporaryPath = `${this.filePath}.tmp`;
     const descriptor = openSync(temporaryPath, "w");
     try {
-      writeFileSync(descriptor, JSON.stringify(state), "utf8");
+      writeFileSync(descriptor, stringifyJson(state), "utf8");
       fsyncSync(descriptor);
     } finally {
       closeSync(descriptor);

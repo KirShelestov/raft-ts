@@ -17,6 +17,7 @@ async function main(): Promise<void> {
     throw new Error(`Node ${options.id} is not listed in ${options.configPath}`);
   }
   const peers = cluster.nodes.filter((member) => member.id !== self.id);
+  const peerUrls = new Map(peers.map((peer) => [peer.id, peer.url]));
   const logger = new ConsoleLogger(self.id);
 
   const node = new RaftNode({
@@ -25,12 +26,12 @@ async function main(): Promise<void> {
     storage: options.storage === "memory"
       ? new MemoryStateStorage()
       : new FileStateStorage(join(options.dataDir, `${self.id}.json`)),
-    transport: new HttpTransport(new Map(peers.map((peer) => [peer.id, peer.url])), cluster.rpcTimeoutMs),
+    transport: new HttpTransport(peerUrls, cluster.rpcTimeoutMs),
     timing: cluster.timing,
     logger,
   });
 
-  const server = createHttpServer(node);
+  const server = createHttpServer(node, peerUrls);
   const url = new URL(self.url);
   server.listen(Number(url.port), options.host ?? url.hostname);
   await once(server, "listening");

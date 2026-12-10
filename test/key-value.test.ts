@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdtempSync, rmSync, rmdirSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, rmdirSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { createHttpServer } from "../src/api/http-server.js";
+import { parseQueryWrite } from "../src/api/codec.js";
+import { parseJson, stringifyJson } from "../src/codec/validation.js";
 import { NotLeaderError, RaftNode } from "../src/core/raft-node.js";
 import { Role } from "../src/core/types.js";
 import { FileStateStorage } from "../src/storage/file-state-storage.js";
@@ -42,6 +44,7 @@ describe("replicated key-value API", () => {
     const second = { key, value: 42 };
     const nullable = { key: "empty", value: null };
     const emptyKey = { key: "", value: "stored" };
+    const bool = { key: "off", value: false };
     const query = `/query?${new URLSearchParams({ key })}`;
 
     assert.deepEqual(await readJson(await get("/log"), 200), []);
@@ -54,6 +57,8 @@ describe("replicated key-value API", () => {
     assert.deepEqual(await readJson(await post("/query", nullable), 200), nullable);
     assert.deepEqual(await readJson(await get("/query?key=empty"), 200), nullable);
     assert.deepEqual(await readJson(await post("/query", emptyKey), 200), emptyKey);
+    assert.deepEqual(await readJson(await post("/query", bool), 200), bool);
+    assert.deepEqual(await readJson(await get("/query?key=off"), 200), bool);
 
     const forgedValue = { key: "forged", value: "from a legacy command" };
     const opaque = { kind: "kv-set", ...forgedValue, command: forgedValue };
@@ -64,10 +69,9 @@ describe("replicated key-value API", () => {
       { response: await get("/query"), loc: ["query", "key"] },
       { response: await get("/query?key="), loc: ["query", "key"] },
       { response: await post("/query", { key: "invalid" }), loc: ["body", "value"] },
-      { response: await post("/query", { key: "invalid", value: true }), loc: ["body", "value"] },
       { response: await fetch(new URL("/query", base), {
         method: "POST", headers: { "content-type": "application/json" },
-        body: '{"key":"invalid","value":[1e309]}',
+        body: '{"key":"invalid","value":[01]}',
       }), loc: ["body"] },
     ];
     for (const { response, loc } of invalid) {
@@ -81,7 +85,7 @@ describe("replicated key-value API", () => {
       assert.equal(typeof issue.type, "string");
     }
 
-    assert.deepEqual(await readJson(await get("/log"), 200), [first, second, nullable, emptyKey]);
+    assert.deepEqual(await readJson(await get("/log"), 200), [first, second, nullable, emptyKey, bool]);
     const diagnostic = await readJson(await get("/raft/log"), 200) as {
       entries: { kind?: string; command: unknown }[];
     };
@@ -139,8 +143,10 @@ describe("replicated key-value API", () => {
     };
 
     const original = await boot();
-    const saved = { key: "persisted", value: ["from disk", false, 123] };
+    const raw = '{"key":"persisted","value":["from disk",false,9007199254740993,1e309]}';
+    const saved = parseQueryWrite(parseJson(raw));
     await original.setValue(saved);
+    assert.ok(readFileSync(path, "utf8").includes(raw));
     const writeIndex = original.status().lastApplied;
     const previousTerm = original.status().currentTerm;
     original.stop();
@@ -151,6 +157,7 @@ describe("replicated key-value API", () => {
     assert.equal(restarted.status().lastApplied, writeIndex + 1);
     assert.equal(restarted.showLog().entries.at(-1)?.kind, "noop");
     assert.deepEqual(await restarted.getValue(saved.key), saved);
+    assert.equal(stringifyJson(await restarted.getValue(saved.key)), raw);
     assert.deepEqual(restarted.showKeyValueLog(), [saved]);
   });
 });

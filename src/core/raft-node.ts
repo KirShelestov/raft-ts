@@ -171,7 +171,7 @@ export class RaftNode {
   addEntries(commands: readonly unknown[]): AddedBatch {
     this.requireLeader();
     const batch = this.appendLocal(commands.map((command) => ({ command })));
-    this.commitIfAlone();
+    this.advanceCommitIndex();
     return batch;
   }
 
@@ -216,10 +216,9 @@ export class RaftNode {
         },
       };
 
-      // A single node applies the batch synchronously, so register first.
       this.pendingApplies.set(nextIndex, pending);
       try {
-        this.commitIfAlone();
+        this.advanceCommitIndex();
       } catch (error) {
         pending.fail(error);
       }
@@ -243,12 +242,6 @@ export class RaftNode {
       ...commands.map((command) => ({ term, ...command })),
     ]);
     return { firstIndex, lastIndex: this.state.log.lastIndex, term };
-  }
-
-  private commitIfAlone(): void {
-    if (this.peers.length === 0) {
-      this.advanceCommitIndex();
-    }
   }
 
   private rejectPendingApplies(leaderId: NodeId | null): void {
@@ -392,7 +385,7 @@ export class RaftNode {
     this.leaderState = leaderState;
     this.electionTimer.stop();
     this.logger.info(`became leader in term ${this.state.currentTerm}`);
-    this.commitIfAlone();
+    this.advanceCommitIndex();
     this.heartbeatTimer.start();
   }
 
@@ -451,7 +444,6 @@ export class RaftNode {
         }
         if (!result.success) {
           progress.backtrack(peer);
-          // A peer that lost acknowledged state cannot backtrack further.
           if (progress.nextIndexFor(peer) === prevLogIndex + 1) {
             return;
           }

@@ -1,3 +1,5 @@
+import type { ExactJsonNumber } from "./exact-json-number.js";
+
 export type NodeId = string;
 export type Term = number;
 export type LogIndex = number;
@@ -10,7 +12,7 @@ export const Role = {
 
 export type Role = (typeof Role)[keyof typeof Role];
 
-export type JsonValue = string | number | boolean | null | JsonObject | readonly JsonValue[];
+export type JsonValue = string | number | boolean | null | ExactJsonNumber | JsonObject | readonly JsonValue[];
 
 export interface JsonObject {
   readonly [key: string]: JsonValue;
@@ -18,7 +20,7 @@ export interface JsonObject {
 
 export interface KeyValue {
   readonly key: string;
-  readonly value: Exclude<JsonValue, boolean>;
+  readonly value: JsonValue;
 }
 
 export type KeyValueCommand =

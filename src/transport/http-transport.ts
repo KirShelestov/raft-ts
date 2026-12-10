@@ -1,3 +1,4 @@
+import { stringifyJson } from "../codec/validation.js";
 import type {
   AppendEntriesArgs,
   AppendEntriesResult,
@@ -21,7 +22,7 @@ export class HttpTransport implements RaftTransport {
   }
 
   async appendEntries(peer: NodeId, args: AppendEntriesArgs): Promise<AppendEntriesResult> {
-    const body = JSON.stringify(args);
+    const body = stringifyJson(args);
     if (args.entries.length <= 1 || Buffer.byteLength(body) <= maxJsonBodyBytes) {
       return this.call(peer, RaftRoutes.appendEntries, body, parseAppendEntriesResult);
     }
