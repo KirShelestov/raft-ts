@@ -144,6 +144,14 @@ describe("Launching two configured nodes in separate processes", () => {
           `[${id}] state machine applied index=${batch.firstIndex} term=${batch.term} result='survive restart'`,
         ) || undefined);
       }
+      const kvBody = '{"key":"restart-kv","value":{"enabled":true,"nested":[null,9007199254740993,1e309]}}';
+      const kvWrite = await fetch(new URL("/query", leaderMember.url), {
+        method: "POST", headers: { "content-type": "application/json" }, body: kvBody,
+      });
+      assert.equal(kvWrite.status, 200);
+      const kvIndex = (await kvWrite.json() as { leader_log_index: number }).leader_log_index;
+      assert.equal(kvIndex, batch.lastIndex + 1);
+      await waitFor(async () => (await statuses()).every((status) => status.lastApplied >= kvIndex) || undefined);
       await stopNodes();
 
       let existingFile: string | undefined;
@@ -163,12 +171,16 @@ describe("Launching two configured nodes in separate processes", () => {
       const restarted = await waitForLeader();
       await waitFor(async () => (await statuses()).every((status) => status.lastApplied === restarted.lastLogIndex)
         || undefined);
+      const restartedLeader = members.find((member) => member.id === restarted.id)!;
+      const restored = await fetch(new URL("/query?key=restart-kv", restartedLeader.url));
+      assert.equal(restored.status, storage === "file" ? 200 : 404);
+      assert.equal(await restored.text(), storage === "file" ? kvBody : '{"error":"not_found"}');
       if (storage === "file") {
         assert.ok(restarted.currentTerm > beforeRestart.currentTerm);
         assert.ok(restarted.lastLogIndex > batch.lastIndex);
         for (const { url } of members) {
           const log = await readLog(url);
-          assert.deepEqual(log.entries.filter((entry) => entry.kind !== "noop").map(({ command }) => command),
+          assert.deepEqual(log.entries.filter((entry) => entry.kind === undefined).map(({ command }) => command),
             ["survive restart", { value: 42 }]);
           assert.deepEqual(log.entries.at(-1), {
             index: restarted.lastLogIndex, term: restarted.currentTerm, kind: "noop", command: null,
@@ -186,7 +198,7 @@ describe("Launching two configured nodes in separate processes", () => {
         await waitFor(async () => (await statuses()).every((status) => status.commitIndex === lastIndex) || undefined);
         for (const member of members) {
           const log = await readLog(member.url);
-          assert.deepEqual(log.entries.filter((entry) => entry.kind !== "noop").map(({ command }) => command),
+          assert.deepEqual(log.entries.filter((entry) => entry.kind === undefined).map(({ command }) => command),
             ["survive restart", { value: 42 }, "new term"]);
         }
       } else {

@@ -16,7 +16,7 @@ import type { StateStorage } from "./storage.js";
 import { ElectionTimer, HeartbeatTimer } from "./timers.js";
 import { assertValidTiming, defaultTiming, type RaftTiming } from "./timing.js";
 import type { RaftTransport } from "./transport.js";
-import { Role, type KeyValue, type KeyValueCommand, type LogCommand, type LogEntry, type LogIndex,
+import { Role, type KeyValue, type LogCommand, type LogEntry, type LogIndex,
   type NodeId, type Term } from "./types.js";
 
 export interface RaftNodeOptions {
@@ -34,6 +34,10 @@ export class NotLeaderError extends Error {
     super("Client requests require a running leader");
   }
 }
+
+export class EntryLostError extends NotLeaderError {}
+
+export class KeyNotFoundError extends Error {}
 
 export class ApplyTimeoutError extends Error {
   constructor() {
@@ -159,13 +163,18 @@ export class RaftNode {
     return this.state.log.toArray().flatMap((entry) => entry.kind === "kv-set" ? [entry.command] : []);
   }
 
-  setValue(entry: KeyValue): Promise<KeyValue> {
-    return this.submitKeyValue({ kind: "kv-set", command: entry });
+  async setValue(entry: KeyValue): Promise<{ leader_log_index: LogIndex }> {
+    const batch = await this.submitCommands([{ kind: "kv-set", command: entry }]);
+    return { leader_log_index: batch.lastIndex };
   }
 
-  getValue(key: string): Promise<KeyValue> {
-    // A committed read confirms leadership and takes its place among concurrent writes.
-    return this.submitKeyValue({ kind: "kv-get", command: key });
+  async getValue(key: string): Promise<KeyValue> {
+    this.requireLeader();
+    const value = this.keyValue.get(key);
+    if (value === undefined) {
+      throw new KeyNotFoundError();
+    }
+    return value;
   }
 
   addEntries(commands: readonly unknown[]): AddedBatch {
@@ -178,14 +187,6 @@ export class RaftNode {
   async submitEntries(commands: readonly unknown[]): Promise<AppliedBatch<string>> {
     const batch = await this.submitCommands(commands.map((command) => ({ command })));
     return { ...batch, results: batch.results.map(String) };
-  }
-
-  private async submitKeyValue(command: KeyValueCommand): Promise<KeyValue> {
-    const { results: [result] } = await this.submitCommands([command]);
-    if (typeof result !== "object") {
-      throw new Error("Expected a key-value application result");
-    }
-    return result;
   }
 
   private async submitCommands(commands: readonly LogCommand[]): Promise<AppliedBatch> {
@@ -245,7 +246,7 @@ export class RaftNode {
   }
 
   private rejectPendingApplies(leaderId: NodeId | null): void {
-    const error = new NotLeaderError(leaderId);
+    const error = new EntryLostError(leaderId);
     for (const pending of this.pendingApplies.values()) {
       pending.fail(error);
     }

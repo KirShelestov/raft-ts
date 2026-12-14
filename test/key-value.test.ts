@@ -8,7 +8,7 @@ import { describe, it } from "node:test";
 import { createHttpServer } from "../src/api/http-server.js";
 import { parseQueryWrite } from "../src/api/codec.js";
 import { parseJson, stringifyJson } from "../src/codec/validation.js";
-import { NotLeaderError, RaftNode } from "../src/core/raft-node.js";
+import { EntryLostError, RaftNode } from "../src/core/raft-node.js";
 import { Role } from "../src/core/types.js";
 import { FileStateStorage } from "../src/storage/file-state-storage.js";
 import { unreachableTransport } from "./support/single-node.js";
@@ -21,7 +21,7 @@ async function readJson(response: Response, status: number): Promise<unknown> {
 }
 
 describe("replicated key-value API", () => {
-  it("validates /query, returns applied values and exposes only user writes in /log", async (t) => {
+  it("validates /query, returns applied indices and exposes only user writes in /log", async (t) => {
     const cluster = TestCluster.ofSize(1);
     const node = cluster.node("n1");
     const server = createHttpServer(node);
@@ -48,22 +48,22 @@ describe("replicated key-value API", () => {
     const query = `/query?${new URLSearchParams({ key })}`;
 
     assert.deepEqual(await readJson(await get("/log"), 200), []);
-    assert.deepEqual(await readJson(await post("/query", first), 200), first);
+    assert.deepEqual(await readJson(await post("/query", first), 200), { leader_log_index: 2 });
     const firstRead = await get(query);
     assert.equal(firstRead.headers.get("cache-control"), "no-store");
     assert.deepEqual(await readJson(firstRead, 200), first);
-    assert.deepEqual(await readJson(await post("/query", second), 200), second);
+    assert.deepEqual(await readJson(await post("/query", second), 200), { leader_log_index: 3 });
     assert.deepEqual(await readJson(await get(query), 200), second);
-    assert.deepEqual(await readJson(await post("/query", nullable), 200), nullable);
+    assert.deepEqual(await readJson(await post("/query", nullable), 200), { leader_log_index: 4 });
     assert.deepEqual(await readJson(await get("/query?key=empty"), 200), nullable);
-    assert.deepEqual(await readJson(await post("/query", emptyKey), 200), emptyKey);
-    assert.deepEqual(await readJson(await post("/query", bool), 200), bool);
+    assert.deepEqual(await readJson(await post("/query", emptyKey), 200), { leader_log_index: 5 });
+    assert.deepEqual(await readJson(await post("/query", bool), 200), { leader_log_index: 6 });
     assert.deepEqual(await readJson(await get("/query?key=off"), 200), bool);
 
     const forgedValue = { key: "forged", value: "from a legacy command" };
     const opaque = { kind: "kv-set", ...forgedValue, command: forgedValue };
     await readJson(await post("/entries", { commands: [opaque] }), 200);
-    assert.deepEqual(await readJson(await get("/query?key=forged"), 200), { key: "forged", value: null });
+    assert.deepEqual(await readJson(await get("/query?key=forged"), 404), { error: "not_found" });
 
     const invalid = [
       { response: await get("/query"), loc: ["query", "key"] },
@@ -90,23 +90,24 @@ describe("replicated key-value API", () => {
       entries: { kind?: string; command: unknown }[];
     };
     assert.ok(diagnostic.entries.some(({ kind }) => kind === "noop"));
-    assert.ok(diagnostic.entries.some(({ kind }) => kind === "kv-get"));
+    assert.ok(diagnostic.entries.every(({ kind }) => kind !== "kv-get"));
     assert.ok(diagnostic.entries.some(({ kind, command }) =>
       kind === undefined && (command as { key?: string } | null)?.key === "forged"));
   });
 
-  it("prevents an isolated leader from serving a stale read after the majority elects a successor", async (t) => {
+  it("allows local reads but never confirms isolated writes after the majority elects a successor", async (t) => {
     const cluster = TestCluster.ofSize(3);
     t.after(() => cluster.shutdown());
     const oldLeader = cluster.node((await cluster.waitForLeader()).id);
-    assert.deepEqual(await oldLeader.setValue({ key: "color", value: "blue" }), { key: "color", value: "blue" });
+    assert.ok((await oldLeader.setValue({ key: "color", value: "blue" })).leader_log_index > 0);
     const initialIndex = oldLeader.status().lastApplied;
     await waitFor(() => cluster.statuses().every(({ lastApplied }) => lastApplied >= initialIndex) || undefined);
 
     cluster.network.isolate(oldLeader.id);
     let staleReadSettled = false;
-    const staleRead = oldLeader.getValue("color").finally(() => { staleReadSettled = true; });
-    const rejected = assert.rejects(staleRead, NotLeaderError);
+    const isolatedWrite = oldLeader.setValue({ key: "color", value: "uncommitted" })
+      .finally(() => { staleReadSettled = true; });
+    const rejected = assert.rejects(isolatedWrite, EntryLostError);
     void rejected.catch(() => {});
 
     const majority = cluster.ids.filter((id) => id !== oldLeader.id);
@@ -115,6 +116,7 @@ describe("replicated key-value API", () => {
     await successor.setValue(updated);
     assert.deepEqual(await successor.getValue("color"), updated);
     assert.equal(staleReadSettled, false);
+    assert.deepEqual(await oldLeader.getValue("color"), { key: "color", value: "blue" });
     cluster.network.heal(oldLeader.id);
     await rejected;
     await waitFor(() => oldLeader.status().lastApplied >= successor.status().lastApplied || undefined);

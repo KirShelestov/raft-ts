@@ -10,7 +10,6 @@ import { Role, type NodeId } from "../src/core/types.js";
 import { maxJsonBodyBytes } from "../src/rpc/limits.js";
 import { MemoryStateStorage } from "../src/storage/memory-state-storage.js";
 import { HttpTransport } from "../src/transport/http-transport.js";
-import { fastTiming } from "./support/test-cluster.js";
 import { waitFor } from "./support/wait.js";
 
 const ids: readonly NodeId[] = ["n1", "n2", "n3"];
@@ -79,8 +78,8 @@ describe("HTTP API over a real 3-node cluster", () => {
         id,
         peers,
         storage: new MemoryStateStorage(),
-        transport: new HttpTransport(new Map(peers.map((peer) => [peer, urlOf(peer)])), 50),
-        timing: { ...fastTiming, heartbeatIntervalMs: 20 },
+        transport: new HttpTransport(new Map(peers.map((peer) => [peer, urlOf(peer)])), 500),
+        timing: { electionTimeoutMinMs: 500, electionTimeoutMaxMs: 900, heartbeatIntervalMs: 50 },
       });
       nodes.set(id, node);
       node.start();
@@ -221,7 +220,7 @@ describe("HTTP API over a real 3-node cluster", () => {
     const entry = { key: "color", value: ["blue", { active: true }] };
     const write = await postJson(leader.id, "/query", entry);
     assert.equal(write.status, 200);
-    assert.deepEqual(await write.json(), entry);
+    assert.deepEqual(await write.json(), { leader_log_index: leader.lastLogIndex + 1 });
     const read = await fetch(new URL("/query?key=color", urlOf(leader.id)));
     assert.equal(read.status, 200);
     assert.deepEqual(await read.json(), entry);
@@ -229,8 +228,8 @@ describe("HTTP API over a real 3-node cluster", () => {
     const appliedIndex = nodes.get(leader.id)!.status().lastApplied;
     await waitFor(() => ids.every((id) => nodes.get(id)!.status().lastApplied >= appliedIndex) || undefined);
     for (const id of ids) {
-      assert.deepEqual(nodes.get(id)!.showLog().entries.slice(-2).map(({ kind, command }) => ({ kind, command })), [
-        { kind: "kv-set", command: entry }, { kind: "kv-get", command: entry.key },
+      assert.deepEqual(nodes.get(id)!.showLog().entries.slice(-1).map(({ kind, command }) => ({ kind, command })), [
+        { kind: "kv-set", command: entry },
       ]);
       const log = await fetch(new URL("/log", urlOf(id)));
       assert.equal(log.status, 200);
@@ -251,7 +250,7 @@ describe("HTTP API over a real 3-node cluster", () => {
     const write = await fetch(new URL("/query", urlOf(follower)), request);
     assert.equal(write.status, 200);
     assert.equal(write.redirected, true);
-    assert.equal(await write.text(), body);
+    assert.deepEqual(await write.json(), { leader_log_index: leader.lastLogIndex + 1 });
 
     const read = await fetch(new URL("/query?" + new URLSearchParams({ key }), urlOf(follower)));
     assert.equal(read.status, 200);
@@ -271,9 +270,28 @@ describe("HTTP API over a real 3-node cluster", () => {
     const entry = { key: "large", value: "a".repeat(2 * maxJsonBodyBytes) };
     const write = await postJson(leader.id, "/query", entry);
     assert.equal(write.status, 200);
-    assert.deepEqual(await write.json(), entry);
+    assert.deepEqual(await write.json(), { leader_log_index: leader.lastLogIndex + 1 });
     const read = await fetch(new URL("/query?key=large", urlOf(leader.id)));
     assert.equal(read.status, 200);
     assert.deepEqual(await read.json(), entry);
   });
+  it("returns distinct applied indices for 40 concurrent HTTP writes and the final overwrite", async () => {
+    const leader = (await Promise.all(ids.map(fetchStatus))).find((status) => status.role === Role.Leader)!;
+    const writes = Array.from({ length: 40 }, (_, i) => ({ key: `parallel-${i}`, value: [i, false, null] }));
+    const results = await Promise.all(writes.map(async (entry) => {
+      const response = await postJson(leader.id, "/query", entry);
+      assert.equal(response.status, 200);
+      return (await response.json() as { leader_log_index: number }).leader_log_index;
+    }));
+    assert.equal(new Set(results).size, writes.length);
+    for (const entry of writes) {
+      const response = await fetch(new URL("/query?" + new URLSearchParams({ key: entry.key }), urlOf(leader.id)));
+      assert.equal(response.status, 200);
+      assert.deepEqual(await response.json(), entry);
+    }
+    const overwritten = { key: writes[0]!.key, value: true };
+    assert.equal((await postJson(leader.id, "/query", overwritten)).status, 200);
+    assert.deepEqual(await (await fetch(new URL("/query?key=" + overwritten.key, urlOf(leader.id)))).json(), overwritten);
+  });
+
 });

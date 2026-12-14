@@ -4,3 +4,4 @@ data/
 *.log
 docs/
 *.pdf
+cluster.wifi.json

@@ -14,6 +14,13 @@ export class KeyValueStateMachine {
     return { key, value: structuredClone(this.values.get(key) ?? null) };
   }
 
+  get(key: string): KeyValue | undefined {
+    if (!this.values.has(key)) {
+      return undefined;
+    }
+    return { key, value: structuredClone(this.values.get(key)!) };
+  }
+
   reset(): void {
     this.values.clear();
   }

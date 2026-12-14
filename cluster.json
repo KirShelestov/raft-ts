@@ -1,13 +1,13 @@
 {
   "nodes": [
-    { "id": "n1", "url": "http://10.236.25.100:3001" },
-    { "id": "n2", "url": "http://10.236.25.100:3002" },
-    { "id": "n3", "url": "http://10.236.25.100:3003" }
+    { "id": "n1", "url": "http://127.0.0.1:3001" },
+    { "id": "n2", "url": "http://127.0.0.1:3002" },
+    { "id": "n3", "url": "http://127.0.0.1:3003" }
   ],
   "timing": {
-    "electionTimeoutMinMs": 150,
-    "electionTimeoutMaxMs": 300,
-    "heartbeatIntervalMs": 50
+    "electionTimeoutMinMs": 1000,
+    "electionTimeoutMaxMs": 2000,
+    "heartbeatIntervalMs": 200
   },
-  "rpcTimeoutMs": 100
+  "rpcTimeoutMs": 1500
 }

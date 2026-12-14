@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { ApplyTimeoutError, NotLeaderError, type RaftNode } from "../core/raft-node.js";
+import { ApplyTimeoutError, EntryLostError, KeyNotFoundError, NotLeaderError, type RaftNode } from "../core/raft-node.js";
 import { InvalidMessageError, parseJson, stringifyJson } from "../codec/validation.js";
 import type { NodeId } from "../core/types.js";
 import { parseAppendEntriesArgs, parseRequestVoteArgs } from "../rpc/codec.js";
@@ -50,6 +50,14 @@ async function handleRequest(
     const body = request.method === "POST" ? await readJsonBody(request, maxBodyBytes) : undefined;
     sendJson(response, 200, await handler(body, searchParams));
   } catch (error) {
+    if (pathname === "/query" && error instanceof KeyNotFoundError) {
+      sendJson(response, 404, { error: "not_found" });
+      return;
+    }
+    if (pathname === "/query" && error instanceof EntryLostError) {
+      sendJson(response, 409, { error: "entry_lost" });
+      return;
+    }
     if (error instanceof NotLeaderError) {
       const leaderUrl = pathname === "/query" && error.leaderId !== null ? peerUrls.get(error.leaderId) : undefined;
       const payload = { error: error.message, leaderId: error.leaderId };
@@ -58,11 +66,12 @@ async function handleRequest(
         sendJson(response, 307, payload);
         return;
       }
-      sendJson(response, 409, payload);
+      sendJson(response, pathname === "/query" ? 503 : 409,
+        pathname === "/query" ? { error: "leader_unknown" } : payload);
       return;
     }
     if (error instanceof ApplyTimeoutError) {
-      sendJson(response, 503, { error: error.message });
+      sendJson(response, 503, { error: pathname === "/query" ? "apply_timeout" : error.message });
       return;
     }
     if (error instanceof QueryValidationError) {
