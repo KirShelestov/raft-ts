@@ -134,6 +134,27 @@ export function parseLogEntries(value: unknown, key = "entries"): LogEntry[] {
     if (kind === "kv-get" && typeof command === "string") {
       return { term, kind, command };
     }
+    if (kind === "kv-cas") {
+      const payload = asFields(command, `${key}[${position}].command`);
+      if (typeof payload["key"] === "string" && isKeyValueValue(payload["expected"])
+        && isKeyValueValue(payload["new"])) {
+        return { term, kind, command: { key: payload["key"], expected: payload["expected"], new: payload["new"] } };
+      }
+    }
+    if (kind === "lease-acquire" || kind === "lease-release" || kind === "lease-expire") {
+      const payload = asFields(command, `${key}[${position}].command`);
+      const name = readNodeId(payload, "key");
+      if (kind === "lease-expire") {
+        return { term, kind, command: { key: name, version: readNonNegativeInteger(payload, "version") } };
+      }
+      const owner_id = readNodeId(payload, "owner_id");
+      if (kind === "lease-release") {
+        return { term, kind, command: { key: name, owner_id, version: readNonNegativeInteger(payload, "version") } };
+      }
+      const ttlMs = readNonNegativeInteger(payload, "ttlMs");
+      if (ttlMs === 0 || ttlMs > 86_400_001) throw new InvalidMessageError("Invalid lease duration");
+      return { term, kind, command: { key: name, owner_id, ttlMs } };
+    }
     if (kind === "kv-set") {
       const payload = asFields(command, `${key}[${position}].command`);
       const name = payload["key"];

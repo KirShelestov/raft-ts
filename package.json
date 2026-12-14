@@ -15,7 +15,8 @@
     "cluster": "tsx scripts/cluster.ts",
     "status": "tsx scripts/status.ts",
     "test": "node --import tsx --test --test-reporter=spec \"test/**/*.test.ts\"",
-    "test:stress": "node --import tsx --test --test-reporter=spec test/chaos.test.ts test/json-adversarial.test.ts test/http-resilience.test.ts test/process-crash.test.ts"
+    "test:stress": "node --import tsx --test --test-reporter=spec test/chaos.test.ts test/json-adversarial.test.ts test/http-resilience.test.ts test/process-crash.test.ts test/cas.test.ts test/leases.test.ts test/lease-api.test.ts test/hw4-recovery.test.ts",
+    "test:hw4": "node --import tsx --test --test-reporter=spec test/cas.test.ts test/leases.test.ts test/lease-api.test.ts test/hw4-recovery.test.ts test/process-crash.test.ts"
   },
   "devDependencies": {
     "@types/node": "^22.20.5",

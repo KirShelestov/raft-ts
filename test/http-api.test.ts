@@ -32,6 +32,9 @@ function lateBound(id: NodeId): RaftHttpNode {
     showKeyValueLog: () => node().showKeyValueLog(),
     submitEntries: (commands) => node().submitEntries(commands),
     setValue: (entry) => node().setValue(entry),
+    compareAndSet: (entry) => node().compareAndSet(entry),
+    acquireLease: (entry) => node().acquireLease(entry),
+    releaseLease: (entry) => node().releaseLease(entry),
     getValue: (key) => node().getValue(key),
     handleRequestVote: (args) => node().handleRequestVote(args),
     handleAppendEntries: (args) => {

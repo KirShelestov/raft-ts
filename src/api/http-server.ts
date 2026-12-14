@@ -1,14 +1,16 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { ApplyTimeoutError, EntryLostError, KeyNotFoundError, NotLeaderError, type RaftNode } from "../core/raft-node.js";
+import { ApplyTimeoutError, EntryLostError, KeyNotFoundError, LeaderNotReadyError, NotLeaderError,
+  OperationRejectedError, type RaftNode } from "../core/raft-node.js";
 import { InvalidMessageError, parseJson, stringifyJson } from "../codec/validation.js";
 import type { NodeId } from "../core/types.js";
 import { parseAppendEntriesArgs, parseRequestVoteArgs } from "../rpc/codec.js";
 import { maxAppendEntriesBodyBytes, maxJsonBodyBytes, maxQueryBodyBytes } from "../rpc/limits.js";
-import { parseCommands, parseQueryKey, parseQueryWrite, QueryValidationError } from "./codec.js";
+import { parseCommands, parseCompareAndSet, parseLeaseInput, parseLeaseOwner, parseQueryKey, parseQueryWrite,
+  QueryValidationError } from "./codec.js";
 import { RaftRoutes } from "../rpc/routes.js";
 
 export type RaftHttpNode = Pick<RaftNode, "status" | "handleRequestVote" | "handleAppendEntries" | "showLog"
-  | "submitEntries" | "getValue" | "setValue" | "showKeyValueLog">;
+  | "submitEntries" | "getValue" | "setValue" | "showKeyValueLog" | "compareAndSet" | "acquireLease" | "releaseLease">;
 
 type RouteHandler = (body: unknown, query: URLSearchParams) => unknown;
 
@@ -19,6 +21,9 @@ export function createHttpServer(node: RaftHttpNode, peerUrls: ReadonlyMap<NodeI
     ["GET /raft/log", () => node.showLog()],
     ["POST /entries", (body) => node.submitEntries(parseCommands(body))],
     ["POST /query", (body) => node.setValue(parseQueryWrite(body))],
+    ["POST /cas", (body) => node.compareAndSet(parseCompareAndSet(body))],
+    ["POST /lock", (body) => node.acquireLease(parseLeaseInput(body))],
+    ["POST /release", (body) => node.releaseLease(parseLeaseOwner(body))],
     ["GET /query", (_body, query) => node.getValue(parseQueryKey(query))],
     [`POST ${RaftRoutes.requestVote}`, (body) => node.handleRequestVote(parseRequestVoteArgs(body))],
     [`POST ${RaftRoutes.appendEntries}`, (body) => node.handleAppendEntries(parseAppendEntriesArgs(body))],
@@ -43,6 +48,7 @@ async function handleRequest(
     return;
   }
   const { pathname, search, searchParams } = url;
+  const clientRoute = ["/query", "/cas", "/lock", "/release"].includes(pathname);
   const handler = routes.get(`${request.method} ${pathname}`);
   if (handler === undefined) {
     sendJson(response, 404, { error: `Route ${request.method} ${pathname} not found` });
@@ -53,32 +59,40 @@ async function handleRequest(
   }
   try {
     const maxBodyBytes = pathname === RaftRoutes.appendEntries ? maxAppendEntriesBodyBytes
-      : pathname === "/query" ? maxQueryBodyBytes : maxJsonBodyBytes;
+      : clientRoute ? maxQueryBodyBytes : maxJsonBodyBytes;
     const body = request.method === "POST" ? await readJsonBody(request, maxBodyBytes) : undefined;
     sendJson(response, 200, await handler(body, searchParams));
   } catch (error) {
-    if (pathname === "/query" && error instanceof KeyNotFoundError) {
+    if (clientRoute && error instanceof KeyNotFoundError) {
       sendJson(response, 404, { error: "not_found" });
       return;
     }
-    if (pathname === "/query" && error instanceof EntryLostError) {
+    if (clientRoute && error instanceof EntryLostError) {
       sendJson(response, 409, { error: "entry_lost" });
       return;
     }
+    if (clientRoute && error instanceof OperationRejectedError) {
+      sendJson(response, error.code === "not_found" ? 404 : 412, { error: error.code });
+      return;
+    }
+    if (clientRoute && error instanceof LeaderNotReadyError) {
+      sendJson(response, 503, { error: "leader_not_ready" });
+      return;
+    }
     if (error instanceof NotLeaderError) {
-      const leaderUrl = pathname === "/query" && error.leaderId !== null ? peerUrls.get(error.leaderId) : undefined;
+      const leaderUrl = clientRoute && error.leaderId !== null ? peerUrls.get(error.leaderId) : undefined;
       const payload = { error: error.message, leaderId: error.leaderId };
       if (leaderUrl !== undefined) {
         response.setHeader("location", new URL(pathname + search, leaderUrl).href);
         sendJson(response, 307, payload);
         return;
       }
-      sendJson(response, pathname === "/query" ? 503 : 409,
-        pathname === "/query" ? { error: "leader_unknown" } : payload);
+      sendJson(response, clientRoute ? 503 : 409,
+        clientRoute ? { error: "leader_unknown" } : payload);
       return;
     }
     if (error instanceof ApplyTimeoutError) {
-      sendJson(response, 503, { error: pathname === "/query" ? "apply_timeout" : error.message });
+      sendJson(response, 503, { error: clientRoute ? "apply_timeout" : error.message });
       return;
     }
     if (error instanceof QueryValidationError) {
@@ -86,7 +100,7 @@ async function handleRequest(
       return;
     }
     if (error instanceof InvalidMessageError) {
-      if (pathname === "/query") {
+      if (clientRoute) {
         sendJson(response, 422, { detail: [{ loc: ["body"], msg: error.message, type: "value_error" }] });
         return;
       }

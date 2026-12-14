@@ -1,5 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { inspect } from "node:util";
+import { LeaseStateMachine } from "./lease-state-machine.js";
 import { KeyValueStateMachine } from "./key-value-state-machine.js";
 import { LeaderState } from "./leader-state.js";
 import { silentLogger, type Logger } from "./logger.js";
@@ -17,7 +18,8 @@ import { ElectionTimer, HeartbeatTimer } from "./timers.js";
 import { assertValidTiming, defaultTiming, type RaftTiming } from "./timing.js";
 import type { RaftTransport } from "./transport.js";
 import { Role, type KeyValue, type LogCommand, type LogEntry, type LogIndex,
-  type NodeId, type Term } from "./types.js";
+  type NodeId, type Term, type CompareAndSet, type LeaseCommand, type LeaseInput, type LeaseOwner,
+  type OperationError, type OperationResult } from "./types.js";
 
 export interface RaftNodeOptions {
   readonly id: NodeId;
@@ -27,6 +29,7 @@ export interface RaftNodeOptions {
   readonly timing?: RaftTiming;
   readonly logger?: Logger;
   readonly random?: () => number;
+  readonly monotonicNow?: () => number;
 }
 
 export class NotLeaderError extends Error {
@@ -38,6 +41,14 @@ export class NotLeaderError extends Error {
 export class EntryLostError extends NotLeaderError {}
 
 export class KeyNotFoundError extends Error {}
+
+export class LeaderNotReadyError extends Error {}
+
+export class OperationRejectedError extends Error {
+  constructor(readonly code: OperationError) {
+    super(code);
+  }
+}
 
 export class ApplyTimeoutError extends Error {
   constructor() {
@@ -51,7 +62,7 @@ interface AddedBatch {
   readonly term: Term;
 }
 
-type ApplyResult = string | KeyValue;
+type ApplyResult = string | KeyValue | OperationResult;
 
 interface AppliedBatch<Result = ApplyResult> extends AddedBatch {
   readonly results: readonly Result[];
@@ -70,6 +81,10 @@ export class RaftNode {
   private readonly logger: Logger;
   private readonly state: PersistentState;
   private readonly keyValue = new KeyValueStateMachine();
+  private readonly leases = new LeaseStateMachine();
+  private readonly monotonicNow: () => number;
+  private leaseReadyIndex: LogIndex | null = null;
+  private readonly leaseDeadlines = new Map<string, { version: LogIndex; deadline: number }>();
   private readonly electionTimer: ElectionTimer;
   private readonly heartbeatTimer: HeartbeatTimer;
 
@@ -91,6 +106,7 @@ export class RaftNode {
     if (new Set(options.peers).size !== options.peers.length) {
       throw new Error("Peer ids must be unique");
     }
+    this.monotonicNow = options.monotonicNow ?? (() => performance.now());
     this.id = options.id;
     this.peers = [...options.peers];
     this.transport = options.transport;
@@ -117,6 +133,9 @@ export class RaftNode {
     this.commitIndex = 0;
     this.lastApplied = 0;
     this.keyValue.reset();
+    this.leases.reset();
+    this.leaseReadyIndex = null;
+    this.leaseDeadlines.clear();
     this.leaderState = null;
     this.replicationInFlight.clear();
     this.votesReceived.clear();
@@ -166,6 +185,48 @@ export class RaftNode {
   async setValue(entry: KeyValue): Promise<{ leader_log_index: LogIndex }> {
     const batch = await this.submitCommands([{ kind: "kv-set", command: entry }]);
     return { leader_log_index: batch.lastIndex };
+  }
+
+  async compareAndSet(entry: CompareAndSet): Promise<{ leader_log_index: LogIndex }> {
+    return this.submitOperation([{ kind: "kv-cas", command: entry }]);
+  }
+
+  async acquireLease(input: LeaseInput): Promise<{ leader_log_index: LogIndex }> {
+    this.requireLeaseLeader();
+    if (!Number.isFinite(input.ttl) || input.ttl <= 0 || input.ttl > 86400) throw new RangeError("Invalid lease TTL");
+    const commands = this.expireLeaseCommands(input.key);
+    commands.push({ kind: "lease-acquire", command: { key: input.key, owner_id: input.owner_id,
+      ttlMs: Math.ceil(input.ttl * 1000) + 1 } });
+    return this.submitOperation(commands);
+  }
+
+  async releaseLease(input: LeaseOwner): Promise<{ leader_log_index: LogIndex }> {
+    this.requireLeaseLeader();
+    const commands = this.expireLeaseCommands(input.key);
+    commands.push({ kind: "lease-release", command: { ...input, version: this.leases.get(input.key)?.version ?? 0 } });
+    return this.submitOperation(commands);
+  }
+
+  private async submitOperation(commands: readonly LogCommand[]): Promise<{ leader_log_index: LogIndex }> {
+    const batch = await this.submitCommands(commands);
+    const result = batch.results.at(-1);
+    if (typeof result !== "object" || !("error" in result)) throw new Error("Expected an operation result");
+    if (result.error !== null) throw new OperationRejectedError(result.error);
+    return { leader_log_index: batch.lastIndex };
+  }
+
+  private requireLeaseLeader(): void {
+    this.requireLeader();
+    if (this.leaseReadyIndex === null || this.lastApplied < this.leaseReadyIndex) throw new LeaderNotReadyError();
+  }
+
+  private expireLeaseCommands(key: string): LeaseCommand[] {
+    const current = this.leases.get(key);
+    if (current === undefined) return [];
+    const deadline = this.leaseDeadlines.get(key);
+    if (deadline?.version !== current.version) throw new LeaderNotReadyError();
+    return this.monotonicNow() >= deadline.deadline
+      ? [{ kind: "lease-expire", command: { key, version: current.version } }] : [];
   }
 
   async getValue(key: string): Promise<KeyValue> {
@@ -375,7 +436,8 @@ export class RaftNode {
     const leaderState = new LeaderState(this.peers, this.state.log.lastIndex);
     try {
       // Replicating a current-term entry commits the inherited prefix too.
-      this.appendLocal([{ kind: "noop", command: null }]);
+      this.leaseReadyIndex = this.appendLocal([{ kind: "noop", command: null }]).lastIndex;
+      this.leaseDeadlines.clear();
     } catch (error) {
       this.logger.warn(`could not persist leader no-op: ${String(error)}`);
       return;
@@ -393,6 +455,8 @@ export class RaftNode {
   private becomeFollower(): void {
     const previousRole = this.role;
     this.role = Role.Follower;
+    this.leaseReadyIndex = null;
+    this.leaseDeadlines.clear();
     this.leaderState = null;
     this.replicationInFlight.clear();
     this.votesReceived.clear();
@@ -492,14 +556,40 @@ export class RaftNode {
       const appliedIndex = this.lastApplied + 1;
       if (entry.kind === "noop") {
         this.lastApplied = appliedIndex;
+        if (this.role === Role.Leader && appliedIndex === this.leaseReadyIndex) {
+          const now = this.monotonicNow();
+          for (const [key, lease] of this.leases.snapshot()) {
+            this.leaseDeadlines.set(key, { version: lease.version, deadline: now + lease.recoveryTtlMs });
+          }
+        }
         continue;
       }
-      const result = entry.kind === undefined ? inspect(entry.command, inspectOptions) : this.keyValue.apply(entry);
+      const result = this.applyCommand(entry, appliedIndex, inspectOptions);
       this.lastApplied = appliedIndex;
       this.pendingApplies.get(appliedIndex)?.accept(result);
       const text = typeof result === "string" ? result : inspect(result, inspectOptions);
       this.logger.info(`state machine applied index=${appliedIndex} term=${entry.term} result=${text}`);
     }
+  }
+
+  private applyCommand(entry: LogEntry, index: LogIndex, inspectOptions: { breakLength: number;
+    customInspect: boolean; maxStringLength: number }): ApplyResult {
+    if (entry.kind === undefined) return inspect(entry.command, inspectOptions);
+    if (entry.kind === "noop") return "noop";
+    if (entry.kind === "kv-set" || entry.kind === "kv-get" || entry.kind === "kv-cas") return this.keyValue.apply(entry);
+    const result = this.leases.apply(entry, index);
+    if (this.role === Role.Leader && this.leaseReadyIndex !== null && index > this.leaseReadyIndex
+      && result.error === null) {
+      const { key } = entry.command;
+      if (entry.kind === "lease-acquire") {
+        const previous = this.leaseDeadlines.get(key)?.deadline ?? Number.NEGATIVE_INFINITY;
+        this.leaseDeadlines.set(key, { version: index, deadline: Math.max(previous,
+          this.monotonicNow() + entry.command.ttlMs) });
+      } else if (this.leases.get(key) === undefined) {
+        this.leaseDeadlines.delete(key);
+      }
+    }
+    return result;
   }
 
   private resetElectionTimer(): void {

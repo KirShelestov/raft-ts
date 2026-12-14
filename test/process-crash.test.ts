@@ -10,7 +10,7 @@ import type { NodeStatus } from "../src/core/status.js";
 import { waitFor } from "./support/wait.js";
 
 describe("abrupt file-backed process failures", () => {
-  it("preserves acknowledged values through SIGKILL of leaders and an abrupt full-cluster restart", async (t) => {
+  it("preserves KV, CAS and live leases through SIGKILL of leaders and an abrupt full-cluster restart", async (t) => {
     const directory = mkdtempSync(join(tmpdir(), "raft-sigkill-"));
     const children = new Map<string, ChildProcess>();
     const members: { id: string; url: string }[] = [];
@@ -72,7 +72,18 @@ describe("abrupt file-backed process failures", () => {
       expected.set(entry.key, entry);
       return result.leader_log_index;
     };
+    const casValue = '{"key":"cas-persist","value":{"enabled":true,"exact":[9007199254740993,1e309]}}';
     const verify = async (leader: { url: string }): Promise<void> => {
+      const casRead = await fetch(leader.url + "/query?key=cas-persist");
+      assert.equal(casRead.status, 200);
+      assert.equal(await casRead.text(), casValue);
+      for (const [key, owner_id, error] of [["protected-key", "intruder", "lease_held"],
+        ["retired-key", "old-token", "owner_retired"]]) {
+        const response = await fetch(leader.url + "/lock", { method: "POST",
+          body: JSON.stringify({ key, owner_id, ttl: 60 }) });
+        assert.equal(response.status, 412);
+        assert.deepEqual(await response.json(), { error });
+      }
       for (const entry of expected.values()) {
         const response = await fetch(leader.url + "/query?" + new URLSearchParams({ key: entry.key }));
         assert.equal(response.status, 200);
@@ -81,6 +92,21 @@ describe("abrupt file-backed process failures", () => {
     };
     for (const member of members) start(member.id);
     let leader = await elect();
+    const initial = await fetch(leader.url + "/query", { method: "POST", body: '{"key":"cas-persist","value":null}' });
+    assert.equal(initial.status, 200);
+    await initial.arrayBuffer();
+    const casWrite = await fetch(leader.url + "/cas", { method: "POST",
+      body: '{"key":"cas-persist","expected":null,"new":{"enabled":true,"exact":[9007199254740993,1e309]}}' });
+    assert.equal(casWrite.status, 200);
+    await casWrite.arrayBuffer();
+    for (const [key, owner_id] of [["protected-key", "holder"], ["retired-key", "old-token"]]) {
+      const response = await fetch(leader.url + "/lock", { method: "POST", body: JSON.stringify({ key, owner_id, ttl: 60 }) });
+      assert.equal(response.status, 200);
+      await response.arrayBuffer();
+    }
+    const released = await fetch(leader.url + "/release", { method: "POST", body: '{"key":"retired-key","owner_id":"old-token"}' });
+    assert.equal(released.status, 200);
+    await released.arrayBuffer();
     for (let round = 0; round < 4; round++) {
       await write(leader, round);
       const failed = leader.id;
@@ -103,6 +129,6 @@ describe("abrupt file-backed process failures", () => {
     const after = await statuses();
     assert.ok(after.every((s) => s.currentTerm > Math.max(...before.map((s) => s.currentTerm))));
     assert.equal(expected.size, 8);
-    t.diagnostic("four leader SIGKILLs, eight confirmed 128 KiB values, full SIGKILL restart");
+    t.diagnostic("four leader SIGKILLs, persistent CAS/exact numbers/active and retired owners, full SIGKILL restart");
   });
 });

@@ -20,6 +20,7 @@ export class TestCluster {
   constructor(
     readonly ids: readonly NodeId[],
     private readonly timing: RaftTiming = fastTiming,
+    private readonly monotonicNow?: () => number,
   ) {
     for (const id of ids) {
       this.storages.set(id, new MemoryStateStorage());
@@ -89,6 +90,7 @@ export class TestCluster {
       storage,
       transport: this.network.transportFor(id),
       timing: this.timing,
+      monotonicNow: this.monotonicNow,
     });
     this.nodes.set(id, node);
     this.network.attach(node);
