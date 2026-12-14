@@ -67,7 +67,7 @@ function postJson(id: NodeId, path: string, body: unknown): Promise<Response> {
 describe("HTTP API over a real 3-node cluster", () => {
   before(async () => {
     for (const id of ids) {
-      const server = createHttpServer(lateBound(id));
+      const server = createHttpServer(lateBound(id), urls);
       server.listen(0, "127.0.0.1");
       await once(server, "listening");
       servers.set(id, server);
@@ -236,5 +236,44 @@ describe("HTTP API over a real 3-node cluster", () => {
       assert.equal(log.status, 200);
       assert.deepEqual(await log.json(), [entry]);
     }
+  });
+
+  it("redirects KV requests and replicates complex values with exact numbers", async () => {
+    const leader = (await Promise.all(ids.map(fetchStatus))).find((status) => status.role === Role.Leader)!;
+    const follower = ids.find((id) => id !== leader.id)!;
+    const key = "number /?#";
+    const body = '{"key":"number /?#","value":{"flag":true,"nested":[9007199254740993,0.123456789012345678901,1e309,1e-400]}}';
+    const request = { method: "POST", headers: { "content-type": "application/json" }, body };
+    const redirect = await fetch(new URL("/query", urlOf(follower)), { ...request, redirect: "manual" });
+    assert.equal(redirect.status, 307);
+    assert.equal(redirect.headers.get("location"), new URL("/query", urlOf(leader.id)).href);
+
+    const write = await fetch(new URL("/query", urlOf(follower)), request);
+    assert.equal(write.status, 200);
+    assert.equal(write.redirected, true);
+    assert.equal(await write.text(), body);
+
+    const read = await fetch(new URL("/query?" + new URLSearchParams({ key }), urlOf(follower)));
+    assert.equal(read.status, 200);
+    assert.equal(read.redirected, true);
+    assert.equal(await read.text(), body);
+
+    const appliedIndex = nodes.get(leader.id)!.status().lastApplied;
+    await waitFor(() => ids.every((id) => nodes.get(id)!.status().lastApplied >= appliedIndex) || undefined);
+    for (const id of ids) {
+      const log = await fetch(new URL("/log", urlOf(id)));
+      assert.ok((await log.text()).includes(body));
+    }
+  });
+
+  it("round-trips a KV value larger than the legacy request limit", async () => {
+    const leader = (await Promise.all(ids.map(fetchStatus))).find((status) => status.role === Role.Leader)!;
+    const entry = { key: "large", value: "a".repeat(2 * maxJsonBodyBytes) };
+    const write = await postJson(leader.id, "/query", entry);
+    assert.equal(write.status, 200);
+    assert.deepEqual(await write.json(), entry);
+    const read = await fetch(new URL("/query?key=large", urlOf(leader.id)));
+    assert.equal(read.status, 200);
+    assert.deepEqual(await read.json(), entry);
   });
 });

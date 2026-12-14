@@ -33,7 +33,7 @@ export function parseQueryWrite(body: unknown): KeyValue {
   }
   const value = fields["value"];
   if (!isKeyValueValue(value)) {
-    throw new QueryValidationError(["body", "value"], "Expected a string, number, array, object, or null", "value_error");
+    throw new QueryValidationError(["body", "value"], "Expected a JSON value", "value_error");
   }
   return { key, value };
 }

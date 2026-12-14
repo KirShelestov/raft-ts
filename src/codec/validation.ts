@@ -1,3 +1,4 @@
+import { exactJsonNumber, exactJsonNumberText, isExactJsonNumber } from "../core/exact-json-number.js";
 import type { KeyValue, LogEntry } from "../core/types.js";
 
 export class InvalidMessageError extends Error {
@@ -6,17 +7,27 @@ export class InvalidMessageError extends Error {
 
 export type Fields = Readonly<Record<string, unknown>>;
 
+// Node 22 provides the source argument and rawJSON; the ES2023 types omit them.
+const nativeJson = JSON as JSON & {
+  parse(text: string, reviver: (key: string, value: unknown, context: { source?: string }) => unknown): unknown;
+  rawJSON(text: string): object;
+};
+
 export function parseJson(text: string): unknown {
   try {
-    return JSON.parse(text, (_key, value: unknown) => {
+    return nativeJson.parse(text, (_key: string, value: unknown, { source }: { source?: string }) => {
       if (typeof value !== "number") {
         return value;
       }
-      if (!Number.isFinite(value)) {
-        throw new InvalidMessageError("JSON numbers must be finite");
+      const serialized = String(value);
+      if (source === serialized || (Number.isFinite(value) && source !== undefined
+        && decimalValue(source) === decimalValue(serialized))) {
+        return value === 0 ? 0 : value;
       }
-      // JSON.stringify sends -0 as 0. Normalize before storing or applying it.
-      return value === 0 ? 0 : value;
+      if (source === undefined) {
+        throw new InvalidMessageError("JSON number source is unavailable");
+      }
+      return exactJsonNumber(source);
     });
   } catch (error) {
     if (error instanceof InvalidMessageError) {
@@ -26,14 +37,34 @@ export function parseJson(text: string): unknown {
   }
 }
 
-export function isKeyValueValue(value: unknown): value is KeyValue["value"] {
-  if (typeof value === "boolean") {
-    return false;
+// Compare decimal values without converting the significant digits to Number.
+function decimalValue(source: string): string {
+  const negative = source.startsWith("-");
+  const [mantissa, exponent = "0"] = source.slice(negative ? 1 : 0).toLowerCase().split("e", 2);
+  const [whole, fraction = ""] = mantissa!.split(".", 2);
+  const digits = (whole! + fraction).replace(/^0+/, "");
+  if (digits.length === 0) {
+    return "0";
   }
+  let end = digits.length;
+  while (digits[end - 1] === "0") {
+    end--;
+  }
+  const significant = digits.slice(0, end);
+  const scale = Number(exponent) - fraction.length + digits.length - end;
+  return `${negative ? "-" : ""}${significant}e${scale}`;
+}
+
+export function stringifyJson(value: unknown): string {
+  return JSON.stringify(value, (_key, item: unknown) =>
+    isExactJsonNumber(item) ? nativeJson.rawJSON(exactJsonNumberText(item)) : item);
+}
+
+export function isKeyValueValue(value: unknown): value is KeyValue["value"] {
   const pending = [value];
   while (pending.length > 0) {
     const item = pending.pop();
-    if (item === null || typeof item === "string" || typeof item === "boolean"
+    if (item === null || typeof item === "string" || typeof item === "boolean" || isExactJsonNumber(item)
       || (typeof item === "number" && Number.isFinite(item))) {
       continue;
     }
@@ -48,7 +79,7 @@ export function isKeyValueValue(value: unknown): value is KeyValue["value"] {
 }
 
 export function asFields(value: unknown, what: string): Fields {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+  if (typeof value !== "object" || value === null || Array.isArray(value) || isExactJsonNumber(value)) {
     throw new InvalidMessageError(`${what} must be a JSON object`);
   }
   return value as Fields;

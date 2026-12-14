@@ -216,7 +216,6 @@ export class RaftNode {
         },
       };
 
-      // Register before checking quorum: a single node can apply synchronously.
       this.pendingApplies.set(nextIndex, pending);
       try {
         this.advanceCommitIndex();
@@ -445,7 +444,6 @@ export class RaftNode {
         }
         if (!result.success) {
           progress.backtrack(peer);
-          // A peer that lost acknowledged state cannot backtrack further.
           if (progress.nextIndexFor(peer) === prevLogIndex + 1) {
             return;
           }
