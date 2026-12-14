@@ -14,7 +14,8 @@
     "dev": "tsx src/main.ts",
     "cluster": "tsx scripts/cluster.ts",
     "status": "tsx scripts/status.ts",
-    "test": "node --import tsx --test --test-reporter=spec \"test/**/*.test.ts\""
+    "test": "node --import tsx --test --test-reporter=spec \"test/**/*.test.ts\"",
+    "test:stress": "node --import tsx --test --test-reporter=spec test/chaos.test.ts test/json-adversarial.test.ts test/http-resilience.test.ts test/process-crash.test.ts"
   },
   "devDependencies": {
     "@types/node": "^22.20.5",

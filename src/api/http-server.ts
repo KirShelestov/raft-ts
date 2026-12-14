@@ -35,7 +35,14 @@ async function handleRequest(
   request: IncomingMessage,
   response: ServerResponse,
 ): Promise<void> {
-  const { pathname, search, searchParams } = new URL(request.url ?? "/", "http://localhost");
+  let url: URL;
+  try {
+    url = new URL(request.url ?? "/", "http://localhost");
+  } catch {
+    sendJson(response, 400, { error: "Invalid request URL" });
+    return;
+  }
+  const { pathname, search, searchParams } = url;
   const handler = routes.get(`${request.method} ${pathname}`);
   if (handler === undefined) {
     sendJson(response, 404, { error: `Route ${request.method} ${pathname} not found` });
